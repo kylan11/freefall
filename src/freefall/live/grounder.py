@@ -44,11 +44,13 @@ SYSTEM_PROMPT = (
     "* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. "
     "Don't click boxes on their edges unless asked.\n"
     "* you can only use the left_click action to interact with the computer. "
-    'if you cannot find the element, return terminate.", '
+    'if you cannot find the element, you should terminate the task and report the failure.", '
     '"parameters": {"properties": {"action": {"enum": ["left_click", "terminate"], "type": "string"}, '
     '"coordinate": {"type": "array"}}, "required": ["action"], "type": "object"}}}\n'
     "</tools>\n\n"
-    "Reply with ONLY a compact JSON object matching either "
+    "Additionally, if you think the task is infeasible (e.g., the element is not visible on screen), "
+    'return {"action":"terminate","status":"failure"}.\n'
+    "For this interface return ONLY the compact JSON object matching either "
     '{"action":"left_click","coordinate":[x,y]} or {"action":"terminate","status":"failure"}.'
 )
 
@@ -159,19 +161,21 @@ def _encode_jpeg(img: Image.Image, quality: int = 90) -> bytes:
 
 
 def default_grounder_paths() -> tuple[Path, Path]:
-    """Locate the cached GUI-Owl 1.5 2B Q8 GGUF + mmproj pair (overridable via env)."""
+    """Locate the cached GUI-Owl 1.5 GGUF + mmproj pair (preferring 4B Q4_K_M; overridable via env)."""
     env_m = os.environ.get("FREEFALL_GROUNDER_MODEL")
     env_p = os.environ.get("FREEFALL_GROUNDER_MMPROJ")
     if env_m and env_p:
         return Path(env_m), Path(env_p)
-    owl_root = Path.home() / ".cache/freefall-minicpm/grounding/gui-owl"
-    if owl_root.is_dir():
-        for model in sorted(owl_root.rglob("GUI-Owl-*.gguf")):
-            if "mmproj" in model.name:
-                continue
-            mmproj = next((p for p in model.parent.glob("*mmproj*.gguf")), None)
-            if mmproj is not None:
-                return model, mmproj
+    base = Path.home() / ".cache/freefall-minicpm/grounding"
+    for sub in ("gui-owl-4b", "gui-owl", "gui-owl-8b"):
+        owl_root = base / sub
+        if owl_root.is_dir():
+            for model in sorted(owl_root.rglob("GUI-Owl-*.gguf")):
+                if "mmproj" in model.name:
+                    continue
+                mmproj = next((p for p in model.parent.glob("*mmproj*.gguf")), None)
+                if mmproj is not None:
+                    return model, mmproj
     # Fallback to cached Qwen3-VL-2B-Instruct if GUI-Owl is absent.
     qwen_root = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-VL-2B-Instruct-GGUF/snapshots"
     if qwen_root.is_dir():
