@@ -23,6 +23,7 @@ def _cfg(**kw):
     [
         ("provider", "fake:demo"),  # the configured one
         ("provider", "fake:other"),  # scripted: sends nothing
+        ("live provider", "omni:local"),  # local native omni engine: zero egress
         ("decider", "local"),
         ("decider", "heuristic"),
         ("decider", "none"),
