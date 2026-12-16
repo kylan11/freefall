@@ -263,6 +263,8 @@ def test_text_is_forwarded_verbatim_except_mic_controls(tmp_path, telemetry):
         (action("focus", "editor"), 'open "window 0x2"'),
         (action("focus", "workspace dev"), 'open "workspace Dev"'),
         (action("focus", "workspace 5"), 'open "workspace 5"'),
+        (action("focus", "browser"), 'open "org.example.Browser.desktop"'),
+        (action("focus", "Calculator"), 'open "org.kde.kcalc.desktop"'),
         (action("focus", "New App"), 'open "New App"'),
     ],
 )
@@ -275,6 +277,22 @@ def test_actions_become_single_act_lines(tmp_path, event, line):
                     {"app": "org.kde.kolourpaint", "title": "stripes.png — KolourPaint", "handle": "0x3"},
                 ],
                 "workspaces": [{"name": "Dev", "windows": [["Editor", "0x2"]]}],
+                "applications": [
+                    {
+                        "id": "org.example.Browser.desktop",
+                        "name": "Example Browser",
+                        "class": "browser",
+                        "generic": "Web Browser",
+                        "defaults": ["browser"],
+                    },
+                    {
+                        "id": "org.kde.kcalc.desktop",
+                        "name": "KCalc",
+                        "class": "kcalc",
+                        "generic": "Scientific Calculator",
+                        "defaults": [],
+                    },
+                ],
             }
             backend.attach(SimpleNamespace(state=state))
             await output(backend, event)

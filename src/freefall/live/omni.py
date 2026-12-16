@@ -71,6 +71,20 @@ def _focus(target: str, state: dict) -> str:
         ]
         if len(ws_matches) == 1:
             return "window " + ws_matches[0]
+    apps = state.get("applications") or []
+    for app in apps:
+        if any(wanted == app.get(key, "").casefold() for key in ("id", "name", "class")) or any(
+            wanted == role.casefold() for role in app.get("defaults", ())
+        ):
+            return app["id"]
+    if len(wanted) >= 2:
+        app_matches = [
+            app["id"]
+            for app in apps
+            if any(wanted in app.get(key, "").casefold() for key in ("id", "name", "class", "generic"))
+        ]
+        if len(app_matches) == 1:
+            return app_matches[0]
     return target
 
 
