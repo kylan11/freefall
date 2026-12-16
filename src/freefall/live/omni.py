@@ -413,7 +413,8 @@ class OmniBackend:
                 self._write("close").close()
             for stop in (proc.terminate, proc.kill):
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2)
+                    async with asyncio.timeout(2):
+                        await proc.wait()
                     break
                 except TimeoutError:
                     with suppress(ProcessLookupError):
