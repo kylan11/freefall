@@ -1,0 +1,146 @@
+"""Launch the Linux Hyprland client and a private, local-only Freefall Live brain."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from websockets.asyncio.server import unix_serve
+
+from ..config import Config
+from ..server import Hub
+from . import DEFAULT_LIVE
+
+
+def executable(name: str) -> str | None:
+    adjacent = Path(sys.executable).with_name(name)
+    if adjacent.is_file() and os.access(adjacent, os.X_OK):
+        return str(adjacent)
+    return shutil.which(name)
+
+
+def local_config(drive: bool = False, provider: str | None = None) -> Config:
+    spec = provider or os.environ.get("FREEFALL_LIVE_PROVIDER") or DEFAULT_LIVE
+    return Config(
+        provider=spec,
+        live_provider=spec,
+        decider="local",
+        grounder="",
+        stt="off",
+        drive_allowed=drive,
+        confirmations=not drive,
+        app_notes=False,
+        pointer="",
+        live_silence_ms=0,
+    )
+
+
+async def run(args) -> int:
+    client = executable("freefall-linux")
+    if not client:
+        raise RuntimeError("build freefall-linux with the hyprland feature and put it on PATH")
+    if (args.mic or args.mic_source) and not shutil.which("pw-record"):
+        raise RuntimeError("microphone input needs pw-record (PipeWire)")
+    flags = []
+    if args.drive:
+        flags.append("--drive")
+    if args.mic_source:
+        flags.append("--mic-source=" + args.mic_source)
+    elif args.mic:
+        flags.append("--mic")
+    hub = Hub(local_config(drive=args.drive, provider=args.provider))
+    with tempfile.TemporaryDirectory(prefix="freefall-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
+        path = Path(folder) / "live.sock"
+        async with unix_serve(hub.websocket, path=path, compression=None, max_size=16_000_000, origins=[None]):
+            p = await asyncio.create_subprocess_exec(
+                client, "--live-socket", path, *flags, stdout=asyncio.subprocess.PIPE
+            )
+            try:
+                assert p.stdout
+                async for raw in p.stdout:
+                    event = json.loads(raw)
+                    if args.json:
+                        print(raw.decode().rstrip(), flush=True)
+                    elif event["event"] == "live":
+                        print(
+                            f"Live · {event['mode']} · {len(event['displays'])} displays · microphone {'on' if event['mic'] else 'off'}",
+                            flush=True,
+                        )
+                        print(
+                            "Type a request or use /mic on, /mic off, /stop or /quit. Move to a display's top-left corner to stop Drive.",
+                            flush=True,
+                        )
+                    elif event["event"] == "mic":
+                        print("Microphone on" if event["active"] else "Microphone off", flush=True)
+                    elif event["event"] in {"agent", "user"}:
+                        print("You" if event["event"] == "user" else "Freefall", event["text"], flush=True)
+                    elif event["event"] == "action":
+                        result = event["result"]
+                        observed = result.get("observed") or {}
+                        if observed.get("via") == "dry-run":
+                            print("Preview ·", ", ".join(observed.get("planned", [])), flush=True)
+                        else:
+                            print("✓" if result["ok"] else result.get("error", "command failed"), flush=True)
+                return await p.wait()
+            finally:
+                if p.returncode is None:
+                    p.terminate()
+                    try:
+                        async with asyncio.timeout(3):
+                            await p.wait()
+                    except TimeoutError:
+                        p.kill()
+                        await p.wait()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Local-only full-duplex Live on Hyprland.")
+    parser.add_argument(
+        "--drive",
+        action="store_true",
+        help="allow mouse and keyboard without confirmation on every display (default is dry-run)",
+    )
+    parser.add_argument("--mic", action="store_true", help="listen continuously to the default PipeWire source")
+    parser.add_argument("--mic-source", metavar="NODE", help="listen to a named PipeWire source or object serial")
+    parser.add_argument("--provider", metavar="SPEC", help="override local live provider (default: omni:MiniCPM-o-4_5)")
+    parser.add_argument("--panel", action="store_true", help="show a silent Quickshell controller on the desktop")
+    parser.add_argument("--json", action="store_true", help="emit one JSON event per line")
+    args = parser.parse_args()
+    try:
+        if args.panel:
+            if args.json:
+                parser.error("--panel and --json are mutually exclusive")
+            shell = shutil.which("qs")
+            if not shell:
+                raise RuntimeError("The Live panel needs Quickshell (qs).")
+            worker = [sys.executable, "-m", "freefall.live.linux", "--json"]
+            if args.drive:
+                worker.append("--drive")
+            if args.mic:
+                worker.append("--mic")
+            if args.mic_source:
+                worker.extend(["--mic-source", args.mic_source])
+            if args.provider:
+                worker.extend(["--provider", args.provider])
+            path = Path(__file__).with_name("panel") / "shell.qml"
+            os.execve(
+                shell,
+                [shell, "--no-duplicate", "--path", str(path)],
+                {**os.environ, "FREEFALL_LIVE_WORKER": json.dumps(worker)},
+            )
+        return asyncio.run(run(args))
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError) as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

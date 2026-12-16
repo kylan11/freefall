@@ -279,7 +279,7 @@ ShellRoot {
                             }
                             Text {
                                 width: parent.width
-                                text: root.busy && root.lastRequest ? root.lastRequest : root.ready ? (root.drive ? "Drive" : "Preview") + "  ·  " + (root.microphone ? "Mic on" : "Click to type") : "MiniCPM-o"
+                                text: root.busy && root.lastRequest ? root.lastRequest : root.ready ? (root.drive ? "Drive" : "Preview") + "  ·  " + (root.microphone ? "Mic on" : "Click to type") : "Local Omni"
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 font.pixelSize: 12

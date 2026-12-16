@@ -1266,7 +1266,7 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if voice_stays_local(cfg) and split_spec(spec)[0] not in {"fake", "minicpm"}:
+        if voice_stays_local(cfg) and split_spec(spec)[0] not in {"fake", "minicpm", "omni"}:
             # Live streams the microphone to its model; "voice stays on this
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
             await self.emit(

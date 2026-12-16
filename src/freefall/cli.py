@@ -68,6 +68,7 @@ def _key_vendor(spec: str) -> str | None:
         "none",
         "fake",
         "nemotron",
+        "omni",
         "minicpm",
         "ollama",
         "lmstudio",
