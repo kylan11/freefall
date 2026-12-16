@@ -431,13 +431,19 @@ class LiveAgent:
                     await self.s.live_stop(disconnected=True)
                 return
 
+    def _local_cancelled(self, call_id: str) -> bool:
+        checker = getattr(self.backend, "is_cancelled", None)
+        if callable(checker):
+            return bool(checker(call_id))
+        return call_id != getattr(self.backend, "call_id", None)
+
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         local = getattr(self.backend, "local_planner", False)
         reply_limit = 4096 if local else 400
         if local:
             if ev.kind == "tool_call":
-                if ev.call_id != self.backend.call_id:
+                if self._local_cancelled(ev.call_id):
                     return
                 self.refs.clear()
             for recent in (self.trace, self.metrics.tool_calls, self.metrics.speech_events, self.metrics.errors):
@@ -651,7 +657,7 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
-                    if request_id is not None and request_id != getattr(self.backend, "call_id", None):
+                    if request_id is not None and self._local_cancelled(request_id):
                         return {"ok": False, "done": done, "error": "cancelled"}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"

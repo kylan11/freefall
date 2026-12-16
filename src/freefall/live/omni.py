@@ -75,8 +75,8 @@ class OmniBackend:
         self.model = model
         self.name = f"omni:{model}"
         self.call_id: str = ""
-        self._active_call_id = ""
-        self._call = ""
+        self._in_flight: dict[str, str] = {}
+        self._cancelled: set[str] = set()
         self._seq = 0
         self._reasoning = False
         self._session = None
@@ -84,6 +84,7 @@ class OmniBackend:
         self.grounder = grounder
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task | None = None
+        self._write_lock = asyncio.Lock()
         self._events: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._closed = False
         if chunk_ms is None:
@@ -180,12 +181,16 @@ class OmniBackend:
             emit_telemetry("media_in", kind=op, **labels)
         return self._proc.stdin
 
+    async def _send(self, op: str, **fields) -> None:
+        async with self._write_lock:
+            await self._write(op, **fields).drain()
+
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         self._audio.extend(resample_pcm16(pcm, rate, self.audio_rate))
         while len(self._audio) >= self._chunk_bytes:
             chunk = self._audio[: self._chunk_bytes]
             del self._audio[: self._chunk_bytes]
-            await self._write("audio", pcm_b64=base64.b64encode(chunk).decode("ascii")).drain()
+            await self._send("audio", pcm_b64=base64.b64encode(chunk).decode("ascii"))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         changes = await asyncio.to_thread(_changed_displays, frame, self._previous)
@@ -193,22 +198,25 @@ class OmniBackend:
             # The engine has two slots. Keep physical hints for the grounder.
             slot = "lower" if r.label in ("lower", "right") else "upper"
             self._hints[slot] = "1" if r.label == "primary" else r.label
-            await self._write("frame", display=slot, jpeg_b64=jpeg, w=w, h=h).drain()
+            await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
             self._previous[r] = sample
         return bool(changes)
 
     async def send_text(self, text: str) -> None:
         if text.strip() not in ("/mic on", "/mic off"):
-            await self._write("text", text=text).drain()
+            await self._send("text", text=text)
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
-        if call_id != self._active_call_id:
+        if call_id in self._cancelled or call_id not in self._in_flight:
             return
-        self._active_call_id = ""
+        call_text = self._in_flight.pop(call_id)
         status = "done" if result.get("ok") else "failed"
         detail = result.get("error") or " ".join(result.get("done", []))
-        note = f"[{status}] {self._call or name} {detail}".strip()
-        await self._write("note", text=" ".join(note.split())[:240]).drain()
+        note = f"[{status}] {call_text or name} {detail}".strip()
+        await self._send("note", text=" ".join(note.split())[:240])
+
+    def is_cancelled(self, call_id: str) -> bool:
+        return call_id in self._cancelled
 
     def _advance(self) -> None:
         self._seq += 1
@@ -216,9 +224,11 @@ class OmniBackend:
 
     def _cancel(self) -> None:
         self._advance()
-        if self._active_call_id:
-            self._events.put_nowait(LiveEvent("tool_cancel", args={"ids": [self._active_call_id]}))
-            self._active_call_id = ""
+        if self._in_flight:
+            ids = list(self._in_flight)
+            self._cancelled.update(ids)
+            self._in_flight.clear()
+            self._events.put_nowait(LiveEvent("tool_cancel", args={"ids": ids}))
         self._reasoning = False
         self._events.put_nowait(LiveEvent("interrupted"))
 
@@ -280,8 +290,7 @@ class OmniBackend:
                 self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni action: {op}"))
                 return
         self._advance()
-        self._active_call_id = self.call_id
-        self._call = msg.get("call") or line
+        self._in_flight[self.call_id] = msg.get("call") or line
         self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": [line]}))
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
