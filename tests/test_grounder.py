@@ -87,7 +87,7 @@ def test_locate_uses_crop_refinement_and_guards_edge_jumps():
 
     g._query = fake_query  # type: ignore[method-assign]
     pt = asyncio.run(g.locate("[lower] scissors icon", frame))
-    assert calls == [(3440, 1440), (800, 500)]
+    assert calls == [(1720, 720), (800, 500)]
     assert pt == (44, 1080 + 310 + (1080 + 317 - 1080 - 250))  # crop y0 = 1080 + 67 = 1147; 1147 + 310 = 1457
     assert g.last_timing["refined"] is True
 
@@ -128,3 +128,34 @@ def test_locate_reuses_identical_view_bytes_for_same_frame_seq():
     asyncio.run(g.locate("[lower] blue dot", frame))
     assert len(seen_bytes) == 2
     assert seen_bytes[0] is seen_bytes[1]
+
+
+def test_locate_falls_back_to_other_display_on_terminate_and_accepts_clamped_edge_refine():
+    frame = _dual_frame()
+    g = LocalVLMGrounder(refine_ultrawide=True, crop_size=(800, 480))
+    g._client = object()  # type: ignore[assignment]
+
+    # Upper returns terminate; fallback locates on lower (with Pass 1 near bottom edge and Pass 2 centered).
+    responses = iter(
+        [
+            (None, 50.0, '{"action":"terminate","status":"failure"}'),
+            ((741, 1000), 80.0, '{"action":"left_click","coordinate":[741,1000]}'),
+            ((500, 514), 60.0, '{"action":"left_click","coordinate":[500,514]}'),
+        ]
+    )
+
+    async def fake_query(jpeg: bytes, prompt: str):
+        return next(responses)
+
+    g._query = fake_query  # type: ignore[method-assign]
+    pt = asyncio.run(g.locate("[upper] Green button", frame))
+    assert pt == (2549, 2287)
+    assert g.last_timing["fallback_display"] == "lower"
+    assert g.last_timing["refined"] is True
+
+    # Absent on both monitors still returns None cleanly.
+    async def absent_query(jpeg: bytes, prompt: str):
+        return None, 40.0, '{"action":"terminate","status":"failure"}'
+
+    g._query = absent_query  # type: ignore[method-assign]
+    assert asyncio.run(g.locate("[upper] Nonexistent icon", frame)) is None

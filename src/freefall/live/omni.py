@@ -32,7 +32,7 @@ def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image], di
             last = previous.get(r)
             if last is not None and ImageStat.Stat(ImageChops.difference(last, sample)).mean[0] < 2.0:
                 continue
-            view.thumbnail((840, 540), Image.Resampling.LANCZOS)
+            view.thumbnail((1280, 540) if r.w > 2000 else (800, 450), Image.Resampling.LANCZOS)
             buf = BytesIO()
             view.save(buf, "JPEG", quality=80)
             changes.append((r, sample, view.size, base64.b64encode(buf.getvalue()).decode("ascii")))
@@ -48,6 +48,11 @@ def _focus(target: str, state: dict) -> str:
                 return "workspace " + space["name"]
         return "workspace " + target.strip().split(maxsplit=1)[1]
     visible = state.get("visible_windows", [])
+    if wanted in ("upper", "lower"):
+        slot_map = state.get("_display_slots") or {}
+        for window in visible:
+            if slot_map.get(window.get("display")) == wanted:
+                return "window " + window["handle"]
     for window in visible:
         if any(wanted == window.get(key, "").casefold() for key in ("app", "class", "title")):
             return "window " + window["handle"]
@@ -116,7 +121,7 @@ class OmniBackend:
         self._events: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._closed = False
         if chunk_ms is None:
-            chunk_ms = int(os.environ.get("FREEFALL_OMNI_CHUNK_MS", "500"))
+            chunk_ms = int(os.environ.get("FREEFALL_OMNI_CHUNK_MS", "350"))
         if chunk_ms <= 0:
             raise ValueError("chunk_ms must be positive")
         self._chunk_bytes = self.audio_rate * chunk_ms // 1000 * 2
@@ -125,8 +130,11 @@ class OmniBackend:
         self._last_frame_t: dict[str, float] = {}
         self._pending_frames: dict[str, tuple[DisplayRect, Image.Image, int, int, str, float]] = {}
         self._flush_tasks: dict[str, asyncio.Task] = {}
-        self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "0.45"))
+        self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "1.5"))
         self._hints: dict[str, str] = {}
+        self._display_slots: dict[int, str] = {}
+        self._last_window_state: str = ""
+        self._frame_event: asyncio.Event | None = None
 
     def attach(self, session) -> None:
         self._session = session
@@ -236,13 +244,51 @@ class OmniBackend:
                 return raw
         return None
 
+    async def _sync_window_state(self) -> None:
+        state = self._session.state if self._session is not None else None
+        if not isinstance(state, dict):
+            return
+        visible = state.get("visible_windows") or []
+        if not visible:
+            return
+        parts: list[str] = []
+        for w in visible:
+            if not isinstance(w, dict):
+                continue
+            idx = w.get("display")
+            slot = self._display_slots.get(idx)
+            if slot is None:
+                continue
+            app = str(w.get("app") or "").strip()
+            title = str(w.get("title") or "").strip()
+            label = app or title
+            if title and app.lower() in ("python", "python3", ""):
+                label = title[:32]
+            elif title and title.lower() != app.lower() and len(title) <= 24:
+                label = f"{app} ({title})"
+            if not label:
+                continue
+            if w.get("focused"):
+                label += " (focused)"
+            parts.append(f"{slot}: {label}")
+        if not parts:
+            return
+        summary = "[windows] " + " | ".join(parts)
+        if summary != self._last_window_state:
+            self._last_window_state = summary
+            await self._send("state", text=summary)
+
     async def _emit_frame(
         self, slot: str, r: DisplayRect, sample: Image.Image, w: int, h: int, jpeg: str, t: float
     ) -> None:
         self._hints[slot] = "1" if r.label == "primary" else r.label
+        self._display_slots[r.index] = slot
+        await self._sync_window_state()
         await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
         self._previous[r] = sample
         self._last_frame_t[slot] = t
+        if self._frame_event is not None:
+            self._frame_event.set()
 
     async def _flush_slot(self, slot: str, delay: float) -> None:
         await asyncio.sleep(delay)
@@ -254,7 +300,12 @@ class OmniBackend:
             await self._emit_frame(slot, r, sample, w, h, jpeg, t)
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        changes = await asyncio.to_thread(_changed_displays, frame, self._previous, self._displays(frame))
+        displays = self._displays(frame)
+        for r in display_rects(frame, displays=displays):
+            self._display_slots[r.index] = "lower" if r.label in ("lower", "right") else "upper"
+        changes = await asyncio.to_thread(_changed_displays, frame, self._previous, displays)
+        if not changes:
+            await self._sync_window_state()
         sent = False
         for r, sample, (w, h), jpeg in changes:
             # The engine has two slots. Keep physical hints for the grounder.
@@ -283,6 +334,22 @@ class OmniBackend:
         if call_id in self._cancelled or call_id not in self._in_flight:
             return
         call_text = self._in_flight.pop(call_id)
+        if self._session is not None and result.get("ok") and not call_text.startswith(("type(", "say(")):
+            # Flush post-action UI updates (e.g. opened menus/dialogs) immediately before [done].
+            self._last_frame_t.clear()
+            ev = asyncio.Event()
+            self._frame_event = ev
+            try:
+                async with asyncio.timeout(0.22):
+                    await ev.wait()
+            except TimeoutError:
+                pass
+            finally:
+                if self._frame_event is ev:
+                    self._frame_event = None
+            if call_id in self._cancelled:
+                return
+        await self._sync_window_state()
         status = "done" if result.get("ok") else "failed"
         detail = result.get("error") or " ".join(result.get("done", []))
         note = f"[{status}] {call_text or name} {detail}".strip()
@@ -302,6 +369,8 @@ class OmniBackend:
             self._cancelled.update(ids)
             self._in_flight.clear()
             self._events.put_nowait(LiveEvent("tool_cancel", args={"ids": ids}))
+        if self._frame_event is not None:
+            self._frame_event.set()
         self._reasoning = False
         self._events.put_nowait(LiveEvent("interrupted"))
 
@@ -321,11 +390,13 @@ class OmniBackend:
         ):
             self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni arguments: {op}"))
             return
+        raw_slot = display
         display = self._hints.get(display, display) if display is not None else None
 
         def ref(desc: str) -> str:
             return "@" + quote(f"[{display}] {desc}" if display else desc)
 
+        lines: list[str]
         match op, args:
             case "idle", _:
                 if self._reasoning:
@@ -342,30 +413,41 @@ class OmniBackend:
                 self._reasoning = False
                 return
             case "click" | "move", [target]:
-                line = f"{op} {ref(target)}"
+                lines = [f"{op} {ref(target)}"]
             case "double_click", [target]:
-                line = f"double {ref(target)}"
+                lines = [f"double {ref(target)}"]
             case "right_click", [target]:
-                line = f"click {ref(target)} right"
+                lines = [f"click {ref(target)} right"]
             case "drag", [src, dst]:
-                line = f"drag {ref(src)} {ref(dst)}"
+                lines = [f"drag {ref(src)} {ref(dst)}"]
             case "scroll", [direction] if direction in ("down", "up"):
                 # Linux maps positive dy to wheel button 5 (down).
-                line = f"scroll {ref('center')} 0 {5 if direction == 'down' else -5}"
+                lines = [f"scroll {ref('center')} 0 {5 if direction == 'down' else -5}"]
             case "type", [text]:
-                line = f"type {quote(text)}"
+                lines = [f"type {quote(text)}"]
+            case "type", [target, text] if raw_slot is not None:
+                lines = [f"click {ref(target)}", f"type {quote(text)}"]
             case "press", [keys]:
-                line = f"press {keys}"
+                lines = [f"press {keys}"]
+                if raw_slot is not None and self._session is not None:
+                    visible = (self._session.state or {}).get("visible_windows") or []
+                    for w in visible:
+                        if isinstance(w, dict) and self._display_slots.get(w.get("display")) == raw_slot:
+                            if not w.get("focused") and w.get("handle"):
+                                lines.insert(0, f"open {quote('window ' + w['handle'])}")
+                            break
             case "focus", [target] if target.strip():
-                state: dict = self._session.state if self._session is not None else {}
-                line = f"open {quote(_focus(target, state))}"
+                state: dict = dict(self._session.state) if self._session is not None else {}
+                state["_display_slots"] = self._display_slots
+                lines = [f"open {quote(_focus(target, state))}"]
             case _:
                 self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni action: {op}"))
                 return
+        line = "; ".join(lines)
         self._advance()
         self._in_flight[self.call_id] = msg.get("call") or line
         emit_telemetry("omni_action", call=self._in_flight[self.call_id], line=line)
-        self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": [line]}))
+        self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": lines}))
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
         displays = self._displays(frame)

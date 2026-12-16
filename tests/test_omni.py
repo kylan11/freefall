@@ -189,7 +189,7 @@ def test_chunking_resamples_and_preserves_silence(tmp_path, telemetry, monkeypat
 
 def test_default_and_explicit_audio_chunk_size(tmp_path):
     async def run():
-        for kw, size in [({}, 16000), ({"chunk_ms": 20}, 640)]:
+        for kw, size in [({}, 11200), ({"chunk_ms": 20}, 640)]:
             path = tmp_path / str(size)
             async with running(path, **kw) as backend:
                 await backend.send_audio(bytes(size + 2), 16000)
@@ -219,7 +219,7 @@ def test_frames_compare_each_display_to_last_sent(tmp_path, telemetry):
     assert [(t["event"], t["kind"], t["display"]) for t in telemetry] == [
         ("media_in", "frame", f["display"]) for f in frames
     ]
-    for f, size, gray in zip(frames, [(540, 540), (840, 336), (840, 336)], [30, 90, 92], strict=True):
+    for f, size, gray in zip(frames, [(450, 450), (800, 320), (800, 320)], [30, 90, 92], strict=True):
         assert f["op"] == "frame" and f["ts_ms"] > 0
         with Image.open(BytesIO(base64.b64decode(f["jpeg_b64"]))) as image:
             assert image.format == "JPEG"
@@ -542,3 +542,41 @@ def test_frame_pacing_flushes_latest_resting_change(tmp_path, monkeypatch):
     assert [f["display"] for f in frames] == ["upper", "lower", "lower"]
     with Image.open(BytesIO(base64.b64decode(frames[-1]["jpeg_b64"]))) as image:
         assert image.getpixel((0, 0)) == (180, 180, 180)
+
+
+def test_monitor_press_focuses_unfocused_window_and_typed_target_clicks_first(tmp_path):
+    path = tmp_path / "wire"
+
+    class StubSession:
+        displays = dual_frame().meta["displays"]
+        state = {
+            "visible_windows": [
+                {"display": 1, "handle": "0xaaa", "focused": False, "app": "mpv", "title": "clip.mp4 - mpv"},
+                {"display": 2, "handle": "0xbbb", "focused": True, "app": "python3", "title": "Drawing studio"},
+            ]
+        }
+
+    async def run():
+        async with running(path) as backend:
+            backend.attach(StubSession())
+            await backend.send_frame(dual_frame())
+            events = backend.events()
+            await output(
+                backend,
+                action("press", "space", display="upper"),
+                action("type", "Text box", "413345", display="lower"),
+            )
+            ev1 = await anext(events)
+            ev2 = await anext(events)
+            assert ev1.args == {"lines": ['open "window 0xaaa"', "press space"]}
+            assert ev2.args == {"lines": ['click @"[lower] Text box"', 'type "413345"']}
+
+    asyncio.run(run())
+    states = [m for m in messages(path) if m["op"] == "state"]
+    assert states == [
+        {
+            "op": "state",
+            "text": "[windows] upper: mpv (clip.mp4 - mpv) | lower: Drawing studio (focused)",
+            "ts_ms": states[0]["ts_ms"],
+        }
+    ]

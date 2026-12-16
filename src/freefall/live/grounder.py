@@ -174,7 +174,7 @@ def default_grounder_paths() -> tuple[Path, Path]:
     if env_m and env_p:
         return Path(env_m), Path(env_p)
     base = Path.home() / ".cache/freefall-minicpm/grounding"
-    for sub in ("gui-owl-4b", "gui-owl", "gui-owl-8b"):
+    for sub in ("gui-owl-4b", "gui-owl-8b", "gui-owl"):
         owl_root = base / sub
         if owl_root.is_dir():
             for model in sorted(owl_root.rglob("GUI-Owl-*.gguf")):
@@ -219,10 +219,10 @@ class LocalVLMGrounder:
         mmproj: Path | None = None,
         *,
         server_bin: str | None = None,
-        image_max_tokens: int = 1024,
+        image_max_tokens: int = 768,
         image_min_tokens: int = 256,
         refine_ultrawide: bool = True,
-        crop_size: tuple[int, int] = (896, 560),
+        crop_size: tuple[int, int] = (800, 480),
     ):
         self.model = model
         self.mmproj = mmproj
@@ -366,62 +366,77 @@ class LocalVLMGrounder:
             if frame.seq > 0:
                 self._cached_rgb = (frame.seq, rgb)
                 self._cached_view = None
-        if chosen is not None:
-            bx, by, bw, bh = chosen.x, chosen.y, chosen.w, chosen.h
-        else:
-            bx, by, bw, bh = 0, 0, rgb.width, rgb.height
 
-        view_key = (frame.seq, bx, by, bw, bh)
-        if self._cached_view is not None and self._cached_view[0] == view_key and frame.seq > 0:
-            view_jpeg = self._cached_view[1]
-        else:
-            view = rgb.crop((bx, by, bx + bw, by + bh)) if chosen is not None else rgb
-            view_jpeg = _encode_jpeg(view, quality=90)
-            if frame.seq > 0:
-                self._cached_view = (view_key, view_jpeg)
-        prompt1 = f"Locate the center of: {desc}"
-        async with self._lock:
+        async def _locate_on(rect: DisplayRect | None) -> tuple[tuple[int, int] | None, dict[str, Any]]:
+            if rect is not None:
+                bx, by, bw, bh = rect.x, rect.y, rect.w, rect.h
+            else:
+                bx, by, bw, bh = 0, 0, rgb.width, rgb.height
+            view_key = (frame.seq, bx, by, bw, bh)
+            if self._cached_view is not None and self._cached_view[0] == view_key and frame.seq > 0:
+                view_jpeg = self._cached_view[1]
+            else:
+                view = rgb.crop((bx, by, bx + bw, by + bh)) if rect is not None else rgb
+                if self.refine_ultrawide and bw > 2000:
+                    view = view.resize((bw // 2, bh // 2), Image.Resampling.LANCZOS)
+                view_jpeg = _encode_jpeg(view, quality=88)
+                if frame.seq > 0:
+                    self._cached_view = (view_key, view_jpeg)
+            prompt1 = f"Locate the center of: {desc}"
             pt1, ms1, raw1 = await self._query(view_jpeg, prompt1)
             if pt1 is None:
-                self.last_timing = {
+                return None, {
                     "pass1_ms": round(ms1, 1),
                     "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
                     "raw1": raw1,
                     "refined": False,
                 }
-                return None
             px1, py1 = norm_to_pixels(pt1[0], pt1[1], bx, by, bw, bh)
             if not self.refine_ultrawide or bw <= 2000:
-                self.last_timing = {
+                return (px1, py1), {
                     "pass1_ms": round(ms1, 1),
                     "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
                     "raw1": raw1,
                     "refined": False,
                 }
-                return px1, py1
-
             # Pass 2: native-resolution crop centered on Pass 1 to sharpen small unlabeled ultrawide controls.
             cx0, cy0, cw, ch = clamp_crop(px1, py1, self.crop_size[0], self.crop_size[1], (bx, by, bw, bh))
             crop_jpeg = _encode_jpeg(rgb.crop((cx0, cy0, cx0 + cw, cy0 + ch)), quality=92)
             prompt2 = f"This is a zoomed-in view around the target. Locate the exact center of: {desc}"
             pt2, ms2, raw2 = await self._query(crop_jpeg, prompt2)
+            final = (px1, py1)
+            used_refine = False
+            if pt2 is not None:
+                # Guard against crop-edge hallucinations; compare shift against crop center too when Pass 1 clamped at an edge.
+                edge_hit = pt2[0] <= 15 or pt2[0] >= 985 or pt2[1] <= 15 or pt2[1] >= 985
+                rx, ry = norm_to_pixels(pt2[0], pt2[1], cx0, cy0, cw, ch)
+                ccx, ccy = cx0 + cw // 2, cy0 + ch // 2
+                shift = min(
+                    ((rx - px1) ** 2 + (ry - py1) ** 2) ** 0.5,
+                    ((rx - ccx) ** 2 + (ry - ccy) ** 2) ** 0.5,
+                )
+                if not edge_hit and shift <= 180.0:
+                    final = (rx, ry)
+                    used_refine = True
+            return final, {
+                "pass1_ms": round(ms1, 1),
+                "pass2_ms": round(ms2, 1),
+                "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+                "raw1": raw1,
+                "raw2": raw2,
+                "refined": used_refine,
+            }
 
-        final = (px1, py1)
-        used_refine = False
-        if pt2 is not None:
-            # Guard against crop-edge hallucinations when context was cropped away.
-            edge_hit = pt2[0] <= 15 or pt2[0] >= 985 or pt2[1] <= 15 or pt2[1] >= 985
-            rx, ry = norm_to_pixels(pt2[0], pt2[1], cx0, cy0, cw, ch)
-            shift = ((rx - px1) ** 2 + (ry - py1) ** 2) ** 0.5
-            if not edge_hit and shift <= 140.0:
-                final = (rx, ry)
-                used_refine = True
-        self.last_timing = {
-            "pass1_ms": round(ms1, 1),
-            "pass2_ms": round(ms2, 1),
-            "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
-            "raw1": raw1,
-            "raw2": raw2,
-            "refined": used_refine,
-        }
-        return final
+        async with self._lock:
+            pt, timing = await _locate_on(chosen)
+            if pt is None and chosen is not None and len(rects) > 1:
+                for alt in rects:
+                    if alt == chosen:
+                        continue
+                    pt, alt_timing = await _locate_on(alt)
+                    if pt is not None:
+                        alt_timing["fallback_display"] = alt.label
+                        timing = alt_timing
+                        break
+        self.last_timing = timing
+        return pt
