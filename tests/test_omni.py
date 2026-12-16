@@ -474,3 +474,27 @@ def test_grounder_failure_reaps_engine(tmp_path, monkeypatch):
         grounder.close.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_queued_multistep_actions_survive_new_call_until_cancel(tmp_path):
+    path = tmp_path / "wire"
+
+    async def run():
+        async with running(path) as backend:
+            events = backend.events()
+            await output(backend, action("click", "star", display="upper"), action("click", "play", display="upper"))
+            first = await anext(events)
+            second = await anext(events)
+            assert first.call_id == "omni-1" and second.call_id == "omni-2"
+            assert not backend.is_cancelled(first.call_id)
+            assert not backend.is_cancelled(second.call_id)
+            await backend.send_tool_result(first.call_id, "act", {"ok": True, "done": ["clicked star"]})
+            await output(backend, action("cancel"))
+            cancel = await anext(events)
+            assert cancel == LiveEvent("tool_cancel", args={"ids": [second.call_id]})
+            assert backend.is_cancelled(second.call_id)
+            assert await anext(events) == LiveEvent("interrupted")
+
+    asyncio.run(run())
+    notes = [m for m in messages(path) if m["op"] == "note"]
+    assert len(notes) == 1 and "clicked star" in notes[0]["text"]
