@@ -64,10 +64,7 @@ def _focus(target: str, state: dict) -> str:
         if len(vis_matches) == 1:
             return "window " + vis_matches[0]
         ws_matches = [
-            handle
-            for space in spaces
-            for app, handle in space.get("windows", [])
-            if wanted in app.casefold()
+            handle for space in spaces for app, handle in space.get("windows", []) if wanted in app.casefold()
         ]
         if len(ws_matches) == 1:
             return "window " + ws_matches[0]
@@ -393,7 +390,9 @@ class OmniBackend:
                 meta={**(frame.meta if isinstance(frame.meta, dict) else {}), "displays": displays},
             )
         pt = await self.grounder.locate(target, frame)
-        emit_telemetry("grounder", target=target, point=list(pt) if pt else None, timing=getattr(self.grounder, "last_timing", {}))
+        emit_telemetry(
+            "grounder", target=target, point=list(pt) if pt else None, timing=getattr(self.grounder, "last_timing", {})
+        )
         return pt
 
     async def close(self) -> None:

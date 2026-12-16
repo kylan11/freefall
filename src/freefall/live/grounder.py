@@ -29,8 +29,10 @@ from ..types import Frame
 # Matches GUI-Owl 1.5's native tool-call format while restricting decode to ~15 tokens.
 GROUNDER_GBNF = (
     r'root ::= "{\"action\":\"left_click\",\"coordinate\":[" coord "," coord "]}"'
-    r' | "{\"action\":\"terminate\",\"status\":\"failure\"}"' "\n"
-    r'coord ::= "1000" | [1-9][0-9][0-9] | [1-9][0-9] | [0-9]' "\n"
+    r' | "{\"action\":\"terminate\",\"status\":\"failure\"}"'
+    "\n"
+    r'coord ::= "1000" | [1-9][0-9][0-9] | [1-9][0-9] | [0-9]'
+    "\n"
 )
 
 SYSTEM_PROMPT = (
@@ -114,7 +116,11 @@ def select_display(hint: str | None, rects: list[DisplayRect]) -> DisplayRect | 
     if not hint or not rects:
         return rects[0] if len(rects) == 1 else None
     for r in rects:
-        if hint == r.label or hint == r.name.lower() or hint in {str(r.index), f"display {r.index}", f"display{r.index}"}:
+        if (
+            hint == r.label
+            or hint == r.name.lower()
+            or hint in {str(r.index), f"display {r.index}", f"display{r.index}"}
+        ):
             return r
     return None
 
@@ -344,9 +350,7 @@ class LocalVLMGrounder:
         raw = resp.json()["choices"][0]["message"]["content"]
         return parse_grounder_json(raw), ms, raw
 
-    async def locate(
-        self, target: str, frame: Frame, *, displays: list[dict] | None = None
-    ) -> tuple[int, int] | None:
+    async def locate(self, target: str, frame: Frame, *, displays: list[dict] | None = None) -> tuple[int, int] | None:
         """Locate `target` inside the already-captured live `frame`. Returns composite frame (x, y) or None."""
         if self._client is None:
             await self.start()
@@ -379,11 +383,21 @@ class LocalVLMGrounder:
         async with self._lock:
             pt1, ms1, raw1 = await self._query(view_jpeg, prompt1)
             if pt1 is None:
-                self.last_timing = {"pass1_ms": round(ms1, 1), "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1), "raw1": raw1, "refined": False}
+                self.last_timing = {
+                    "pass1_ms": round(ms1, 1),
+                    "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+                    "raw1": raw1,
+                    "refined": False,
+                }
                 return None
             px1, py1 = norm_to_pixels(pt1[0], pt1[1], bx, by, bw, bh)
             if not self.refine_ultrawide or bw <= 2000:
-                self.last_timing = {"pass1_ms": round(ms1, 1), "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1), "raw1": raw1, "refined": False}
+                self.last_timing = {
+                    "pass1_ms": round(ms1, 1),
+                    "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+                    "raw1": raw1,
+                    "refined": False,
+                }
                 return px1, py1
 
             # Pass 2: native-resolution crop centered on Pass 1 to sharpen small unlabeled ultrawide controls.

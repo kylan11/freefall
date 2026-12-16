@@ -25,7 +25,14 @@ def _dual_frame() -> Frame:
     im.save(buf, format="JPEG", quality=80)
     meta = {
         "displays": [
-            {"id": 1, "name": "DP-1", "origin": [760.0, -1080.0], "width_pt": 1920.0, "height_pt": 1080.0, "scale": 1.0},
+            {
+                "id": 1,
+                "name": "DP-1",
+                "origin": [760.0, -1080.0],
+                "width_pt": 1920.0,
+                "height_pt": 1080.0,
+                "scale": 1.0,
+            },
             {"id": 2, "name": "DP-3", "origin": [0.0, 0.0], "width_pt": 3440.0, "height_pt": 1440.0, "scale": 1.0},
         ]
     }
