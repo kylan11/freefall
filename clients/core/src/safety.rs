@@ -55,11 +55,15 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
-    KeyDown { escape: bool },
+    KeyDown {
+        escape: bool,
+    },
     KeyUp,
     MouseDown,
     MouseUp,
     MouseMove,
+    /// A backend saw the pointer leave its commanded position during input.
+    PointerTakeover,
     Scroll,
 }
 
@@ -111,7 +115,10 @@ impl InputArbiter {
             return Decision::Ignore;
         }
         match e.kind {
-            UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
+            UserEventKind::KeyDown { .. }
+            | UserEventKind::MouseDown
+            | UserEventKind::Scroll
+            | UserEventKind::PointerTakeover => Decision::Interrupt,
             UserEventKind::MouseMove => {
                 self.moves.retain(|t| e.t - t <= 0.25);
                 self.moves.push(e.t);

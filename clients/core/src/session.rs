@@ -84,6 +84,7 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    pub on_dispatch: Option<fn(&str)>,
 }
 
 impl<T: Transport> Client<T> {
@@ -114,6 +115,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            on_dispatch: None,
         }
     }
 
@@ -187,15 +189,26 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn start_live(&mut self) -> Result<(), String> {
-        self.send(
-            ev::LIVE_START,
-            &json!({ "provider": "minicpm:MiniCPM-o-4_5", "speak": false }),
-        )
+        self.send(ev::LIVE_START, &json!({ "speak": false }))
     }
 
-    pub fn send_pcm(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
-        self.t
-            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
+    /// The audio clock and sequence span microphone restarts.
+    pub fn pcm_sender(&self) -> impl FnMut(&[u8]) -> Result<u32, String> + Clone + use<T>
+    where
+        T: Clone,
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+        let mut transport = self.t.clone();
+        let start = self.started;
+        let seq = Arc::new(AtomicU32::new(0));
+        move |pcm| {
+            let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+            transport.send_binary(media::encode(MediaKind::AudioIn, start.elapsed().as_secs_f64(), n, pcm))?;
+            Ok(n)
+        }
     }
 
     pub fn stop_live(&mut self) -> Result<(), String> {
@@ -422,6 +435,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        if let Some(dispatch) = self.on_dispatch {
+            dispatch(&c.cmd_id);
+        }
         let outcome = self.run(c);
         let at = self.now();
         match outcome {

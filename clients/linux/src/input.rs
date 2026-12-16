@@ -78,6 +78,42 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
+#[cfg(feature = "hyprland")]
+pub fn paced_pointer(
+    events: &[PlannedEvent],
+    held: &freefall_client_core::plan::Held,
+    start: (i32, i32),
+) -> Vec<PlannedEvent> {
+    use PlannedEvent::*;
+    const STEPS: u32 = 12;
+    let mut held = held.clone();
+    let mut from = (start.0 as f64 + 0.5, start.1 as f64 + 0.5);
+    let mut out = Vec::new();
+    for event in events {
+        match *event {
+            MouseMove { x, y } => {
+                if held.button_held() {
+                    for i in 1..STEPS {
+                        let t = f64::from(i) / f64::from(STEPS);
+                        out.push(Sleep { ms: 8 });
+                        out.push(MouseMove {
+                            x: from.0 + (x - from.0) * t,
+                            y: from.1 + (y - from.1) * t,
+                        });
+                    }
+                    out.push(Sleep { ms: 8 });
+                }
+                from = (x, y);
+            }
+            MouseDown { .. } | MouseUp { .. } => out.push(Sleep { ms: 16 }),
+            _ => {}
+        }
+        out.push(event.clone());
+        held.apply(event);
+    }
+    out
+}
+
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
 
 /// Background and dry-run input: posts nothing. Drive mode gets a real backend.
@@ -104,6 +140,70 @@ impl Input for ElementsOnly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "hyprland")]
+    #[test]
+    fn drag_and_split_hold_have_the_same_paced_path() {
+        use PlannedEvent::*;
+        use freefall_client_core::{
+            lines::parse,
+            plan::{Held, Mapping, plan},
+        };
+        let map = Mapping {
+            region: [0., -1080., 3440., 2520.],
+            frame: [3440, 2520],
+        };
+        let drag = plan(&parse("drag 800 960 1040 1200").unwrap(), &map).unwrap();
+        let mut held = Held::default();
+        let paced = paced_pointer(&drag, &held, (0, 0));
+        assert_eq!(&paced[..3], &[drag[0].clone(), Sleep { ms: 16 }, drag[1].clone()]);
+        for e in &paced[..3] {
+            held.apply(e);
+        }
+        assert!(held.button_held());
+        let split = paced_pointer(&drag[2..], &held, (800, -120));
+        assert_eq!(split, paced[3..]);
+        assert_eq!(split.len(), 26);
+        for (i, pair) in split[..24].chunks_exact(2).enumerate() {
+            let d = 20. * (i + 1) as f64;
+            assert_eq!(
+                pair,
+                [
+                    Sleep { ms: 8 },
+                    MouseMove {
+                        x: 800.5 + d,
+                        y: -119.5 + d
+                    }
+                ]
+            );
+            held.apply(&pair[1]);
+            assert_eq!(held.release_events(), [drag[3].clone()]);
+        }
+        assert_eq!(split[24..], [Sleep { ms: 16 }, drag[3].clone()]);
+        held.apply(&split[25]);
+        assert!(held.is_empty());
+        assert!(held.let_go_events().is_empty());
+    }
+
+    #[cfg(feature = "hyprland")]
+    #[test]
+    fn click_has_separate_hover_and_press_frames() {
+        use PlannedEvent::*;
+        use freefall_client_core::plan::Held;
+        let button = Button::Left;
+        let click = [MouseMove { x: 1.5, y: 2.5 }, MouseDown { button }, MouseUp { button }];
+        let paced = paced_pointer(&click, &Held::default(), (0, 0));
+        assert_eq!(
+            ops(&paced).unwrap(),
+            [
+                Op::Motion { x: 1.5, y: 2.5 },
+                Op::Sleep { ms: 16 },
+                Op::Button { button, press: true },
+                Op::Sleep { ms: 16 },
+                Op::Button { button, press: false }
+            ]
+        );
+    }
 
     #[test]
     fn events_to_ops() {

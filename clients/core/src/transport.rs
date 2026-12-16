@@ -7,6 +7,10 @@
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use tungstenite::{Message, WebSocket};
@@ -25,6 +29,44 @@ pub trait Transport {
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String>;
     /// None when nothing arrived within `timeout`.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String>;
+}
+
+/// One session reader and one concurrent microphone writer.
+pub struct SharedTransport<T> {
+    socket: Mutex<T>,
+    pending: AtomicUsize,
+    writable: Condvar,
+}
+
+impl<T> SharedTransport<T> {
+    pub fn new(socket: T) -> Arc<Self> {
+        Arc::new(Self {
+            socket: Mutex::new(socket),
+            pending: AtomicUsize::new(0),
+            writable: Condvar::new(),
+        })
+    }
+}
+
+impl<T: Transport> Transport for Arc<SharedTransport<T>> {
+    fn send_text(&mut self, text: String) -> Result<(), String> {
+        self.socket.lock().map_err(|e| e.to_string())?.send_text(text)
+    }
+    fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.pending.fetch_add(1, Ordering::Release);
+        let mut socket = self.socket.lock().map_err(|e| e.to_string())?;
+        self.pending.fetch_sub(1, Ordering::Release);
+        self.writable.notify_one();
+        socket.send_binary(bytes)
+    }
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+        // Repeated timed reads can otherwise reacquire an unfair mutex indefinitely.
+        let socket = self.socket.lock().map_err(|e| e.to_string())?;
+        self.writable
+            .wait_while(socket, |_| self.pending.load(Ordering::Acquire) != 0)
+            .map_err(|e| e.to_string())?
+            .recv(timeout)
+    }
 }
 
 /// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not loopback.

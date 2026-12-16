@@ -1,10 +1,33 @@
 use freefall_client_core::protocol::{DesktopState, DisplayInfo, KeyboardTarget, VisibleWindow, WorkspaceInfo};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[derive(Default)]
+pub struct Cursor {
+    pub last: Cell<(i32, i32)>,
+    pub dragging: Cell<bool>,
+    pub interrupted: Cell<bool>,
+}
+
+impl Cursor {
+    pub fn check(&self, point: (i32, i32)) -> Result<(), String> {
+        if self.interrupted.get() || self.last.get() != point {
+            self.interrupted.set(true);
+            return Err("user moved pointer".into());
+        }
+        Ok(())
+    }
+
+    pub fn motion(&self, expected: (i32, i32), observed: (i32, i32)) -> Result<(), String> {
+        self.last.set(expected);
+        self.check(observed)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Compositor(PathBuf);
@@ -86,14 +109,17 @@ impl Compositor {
         })
     }
 
-    fn dispatch(&self, action: String) -> Result<(), String> {
+    fn dispatch(&self, cursor: &Cursor, action: String) -> Result<(), String> {
+        cursor.check(self.cursor()?)?;
         if self.request(format!("/dispatch {action}").as_bytes())? != b"ok" {
             return Err("workspace or window unavailable".into());
         }
+        // Only a successful focus dispatch may warp the cursor.
+        cursor.last.set(self.cursor()?);
         Ok(())
     }
 
-    fn activate(&self, layout: &Layout, space: &WorkspaceInfo) -> Result<(), String> {
+    fn activate(&self, cursor: &Cursor, layout: &Layout, space: &WorkspaceInfo) -> Result<(), String> {
         if space.focused {
             return Ok(());
         }
@@ -101,33 +127,36 @@ impl Compositor {
         if !identifier(output) || !identifier(&space.name) {
             return Err("unsupported workspace name".into());
         }
-        self.dispatch(format!(r#"hl.dsp.focus({{ monitor = "{output}" }})"#))?;
+        self.dispatch(cursor, format!(r#"hl.dsp.focus({{ monitor = "{output}" }})"#))?;
         let now = self.desktop(layout)?;
         if let Some(active) = now.workspaces.iter().find(|s| s.focused) {
-            if active.name == space.name {
+            if active.name == space.name && active.display == space.display {
                 return Ok(());
             }
             if let Some(special) = active.name.strip_prefix("special:") {
                 if !identifier(special) {
                     return Err("unsupported special workspace".into());
                 }
-                self.dispatch(format!(r#"hl.dsp.workspace.toggle_special("{special}")"#))?;
+                self.dispatch(cursor, format!(r#"hl.dsp.workspace.toggle_special("{special}")"#))?;
                 if self
                     .desktop(layout)?
                     .workspaces
                     .iter()
-                    .any(|s| s.focused && s.name == space.name)
+                    .any(|s| s.focused && s.name == space.name && s.display == space.display)
                 {
                     return Ok(());
                 }
             }
         }
         if let Ok(n) = space.name.parse::<u32>() {
-            self.dispatch(format!("hl.dsp.focus({{ workspace = {n} }})"))?;
+            self.dispatch(cursor, format!("hl.dsp.focus({{ workspace = {n} }})"))?;
         } else if space.name.starts_with("special:") {
-            self.dispatch(format!(r#"hl.dsp.focus({{ workspace = "{}" }})"#, space.name))?;
+            self.dispatch(cursor, format!(r#"hl.dsp.focus({{ workspace = "{}" }})"#, space.name))?;
         } else {
-            self.dispatch(format!(r#"hl.dsp.focus({{ workspace = "name:{}" }})"#, space.name))?;
+            self.dispatch(
+                cursor,
+                format!(r#"hl.dsp.focus({{ workspace = "name:{}" }})"#, space.name),
+            )?;
         }
         if !self
             .desktop(layout)?
@@ -140,7 +169,7 @@ impl Compositor {
         Ok(())
     }
 
-    pub fn open(&self, layout: &Layout, name: &str) -> Result<String, String> {
+    pub fn open(&self, cursor: &Cursor, layout: &Layout, name: &str) -> Result<String, String> {
         let desktop = self.desktop(layout)?;
         if let Some(space) = name.strip_prefix("workspace ") {
             let wanted = desktop
@@ -148,7 +177,7 @@ impl Compositor {
                 .iter()
                 .find(|s| s.name == space)
                 .ok_or("unknown workspace")?;
-            self.activate(layout, wanted)?;
+            self.activate(cursor, layout, wanted)?;
             return Ok(name.to_string());
         }
         if let Some(handle) = name.strip_prefix("window ") {
@@ -157,32 +186,35 @@ impl Compositor {
                 .iter()
                 .find(|s| s.windows.iter().any(|(_, h)| h == handle))
                 .ok_or("window closed")?;
-            self.activate(layout, wanted)?;
+            self.activate(cursor, layout, wanted)?;
             let (_, windows) = self.snapshot(layout)?;
             let window = windows
                 .iter()
                 .find(|w| w.mapped && !w.hidden && w.handle() == handle)
                 .ok_or("window changed")?;
-            self.focus_window(window)?;
+            self.focus_window(cursor, window)?;
             return Ok(window.class.to_string());
         }
         super::apps::launch(name)
     }
 
-    fn focus_window(&self, window: &Window) -> Result<(), String> {
+    fn focus_window(&self, cursor: &Cursor, window: &Window) -> Result<(), String> {
         if self.active()? == window.address {
             return Ok(());
         }
         let address = window.address.strip_prefix("0x").ok_or("unknown window")?;
         let address = u64::from_str_radix(address, 16).map_err(err)?;
-        self.dispatch(format!(r#"hl.dsp.focus({{ window = "address:0x{address:x}" }})"#))?;
+        self.dispatch(
+            cursor,
+            format!(r#"hl.dsp.focus({{ window = "address:0x{address:x}" }})"#),
+        )?;
         if self.active()? != window.address {
             return Err("could not focus the requested window".into());
         }
         Ok(())
     }
 
-    pub fn focus(&self, layout: &Layout, target: &KeyboardTarget) -> Result<bool, String> {
+    pub fn focus(&self, cursor: &Cursor, layout: &Layout, target: &KeyboardTarget) -> Result<(), String> {
         if !self
             .desktop(layout)?
             .visible_windows
@@ -197,22 +229,21 @@ impl Compositor {
             .find(|w| w.handle() == target.handle)
             .ok_or("target window changed")?;
         if self.active()? == window.address {
-            return Ok(false);
+            return Ok(());
         }
         if !target.activate {
             return Err("keyboard focus changed".into());
         }
-        self.focus_window(window)?;
-        Ok(true)
+        self.focus_window(cursor, window)
     }
 
     pub fn cursor(&self) -> Result<(i32, i32), String> {
         #[derive(Deserialize)]
-        struct Cursor {
+        struct Position {
             x: i32,
             y: i32,
         }
-        let c: Cursor = self.query(b"j/cursorpos")?;
+        let c: Position = self.query(b"j/cursorpos")?;
         Ok((c.x, c.y))
     }
 
@@ -393,16 +424,72 @@ impl Layout {
 }
 
 #[cfg(test)]
+pub fn dual_layout() -> Layout {
+    Layout::new(
+        serde_json::from_str(
+            r#"[{"name":"DP-3","x":0,"y":0,"width":3440,"height":1440,"transform":0,"scale":1},
+            {"name":"DP-1","x":760,"y":-1080,"width":1920,"height":1080,"transform":0,"scale":1}]"#,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn focus_dispatch_resyncs_only_its_own_warp() {
+        use std::os::unix::net::UnixListener;
+        let temp = tempfile::tempdir().unwrap();
+        let c = Compositor(temp.path().join("mock.sock"));
+        let socket = UnixListener::bind(&c.0).unwrap();
+        let mock = std::thread::spawn(move || {
+            for (request, response) in [
+                ("j/cursorpos", r#"{"x":0,"y":0}"#),
+                (r#"/dispatch hl.dsp.focus({ monitor = "DP-1" })"#, "ok"),
+                ("j/cursorpos", r#"{"x":1000,"y":-540}"#),
+                ("j/cursorpos", r#"{"x":1001,"y":-540}"#),
+            ] {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut bytes = vec![0; request.len()];
+                stream.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, request.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let cursor = Cursor::default();
+        c.dispatch(&cursor, r#"hl.dsp.focus({ monitor = "DP-1" })"#.into())
+            .unwrap();
+        cursor.check((1000, -540)).unwrap();
+        assert_eq!(
+            c.dispatch(&cursor, "unexpected".into()).unwrap_err(),
+            "user moved pointer"
+        );
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn drag_across_a_gap_is_rejected_even_with_two_valid_ends() {
+        use freefall_client_core::plan::{Held, PlannedEvent::*};
+        let layout = dual_layout();
+        let mut held = Held::default();
+        held.apply(&MouseDown {
+            button: freefall_client_core::lines::Button::Left,
+        });
+        let steps = crate::input::paced_pointer(&[MouseMove { x: 1.5, y: 1.5 }], &held, (800, -500));
+        assert!(layout.relative(800.5, -499.5).is_ok());
+        assert!(layout.relative(1.5, 1.5).is_ok());
+        assert!(
+            steps
+                .iter()
+                .any(|e| matches!(e, MouseMove { x, y } if layout.relative(*x, *y).is_err()))
+        );
+    }
+
+    #[test]
     fn signed_layout_keeps_gaps_out_of_input() {
-        let displays = serde_json::from_str(
-            r#"[{"name":"lower","x":0,"y":0,"width":3440,"height":1440,"transform":0,"scale":1},
-          {"name":"upper","x":760,"y":-1080,"width":1920,"height":1080,"transform":0,"scale":1}]"#,
-        )
-        .unwrap();
-        let layout = Layout::new(displays).unwrap();
+        let layout = dual_layout();
         assert_eq!((layout.width, layout.height), (3440, 2520));
         assert_eq!(layout.relative(760.5, -1079.5).unwrap(), (760, 0));
         assert_eq!(layout.relative(0.5, 0.5).unwrap(), (0, 1080));

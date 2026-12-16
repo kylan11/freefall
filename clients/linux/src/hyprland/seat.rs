@@ -1,4 +1,4 @@
-use super::layout::{Compositor, Layout, err};
+use super::layout::{Compositor, Cursor, Layout, err};
 use crate::{
     input::{self, Op},
     keysyms, monitor,
@@ -9,7 +9,6 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::session::UserMonitor;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -94,12 +93,29 @@ pub struct Seat {
     pointer: ZwlrVirtualPointerV1,
     compositor: Compositor,
     layout: Layout,
-    last: Rc<Cell<(i32, i32)>>,
+    cursor: Rc<Cursor>,
     held: Held,
     mods: u32,
     symbols: BTreeMap<u32, u32>,
     start: Instant,
     stop: Arc<AtomicBool>,
+}
+
+fn observed_motion(cursor: &Cursor, point: (i32, i32)) -> Option<UserEventKind> {
+    let interrupted = cursor.interrupted.replace(false);
+    if point == cursor.last.get() && !interrupted {
+        return None;
+    }
+    if cursor.dragging.get() {
+        // Keep the commanded point until release checks whether it is safe to move back.
+        return Some(UserEventKind::PointerTakeover);
+    }
+    cursor.last.set(point);
+    Some(if interrupted {
+        UserEventKind::PointerTakeover
+    } else {
+        UserEventKind::MouseMove
+    })
 }
 
 fn modifier(sym: u32) -> Option<u32> {
@@ -153,7 +169,8 @@ impl Seat {
         let seat: wl_seat::WlSeat = globals.bind(&q, 1..=7, ()).map_err(err)?;
         let keyboard = k.create_virtual_keyboard(&seat, &q, ());
         let pointer = p.create_virtual_pointer(Some(&seat), &q, ());
-        let last = Rc::new(Cell::new(compositor.cursor()?));
+        let cursor = Rc::new(Cursor::default());
+        cursor.last.set(compositor.cursor()?);
         let mut s = Self {
             queue,
             seat,
@@ -162,7 +179,7 @@ impl Seat {
             pointer,
             compositor,
             layout,
-            last,
+            cursor,
             held: Held::default(),
             mods: 0,
             symbols: BTreeMap::new(),
@@ -175,7 +192,7 @@ impl Seat {
 
     pub fn monitor(&self) -> UserMonitor {
         let start = self.start;
-        let last = self.last.clone();
+        let cursor = self.cursor.clone();
         let c = self.compositor.clone();
         let stop = self.stop.clone();
         let layout = self.layout.clone();
@@ -185,17 +202,16 @@ impl Seat {
             if stop.load(Ordering::Relaxed) {
                 return monitor::stop_events(now).to_vec();
             }
-            if previous.elapsed() < Duration::from_millis(16) {
+            if !cursor.interrupted.get() && previous.elapsed() < Duration::from_millis(16) {
                 return vec![];
             }
             previous = Instant::now();
             let Ok(point) = c.cursor() else {
                 return monitor::stop_events(now).to_vec();
             };
-            let old = last.replace(point);
-            if point == old {
+            let Some(kind) = observed_motion(&cursor, point) else {
                 return vec![];
-            }
+            };
             if layout
                 .outputs
                 .iter()
@@ -203,11 +219,7 @@ impl Seat {
             {
                 return monitor::stop_events(now).to_vec();
             }
-            vec![UserEvent {
-                kind: UserEventKind::MouseMove,
-                tag: 0,
-                t: now,
-            }]
+            vec![UserEvent { kind, tag: 0, t: now }]
         })
     }
 
@@ -257,7 +269,8 @@ impl Seat {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if self.compositor.active()? != focus || self.compositor.cursor()? != self.last.get() {
+            self.cursor.check(self.compositor.cursor()?)?;
+            if self.compositor.active()? != focus {
                 return Err("focus changed before text insertion".into());
             }
             if state.sensitive {
@@ -288,6 +301,7 @@ impl Seat {
             self.dispatch(&ops, releasing)?;
         }
         self.held.apply(event);
+        self.cursor.dragging.set(self.held.button_held());
         Ok(())
     }
 
@@ -317,19 +331,25 @@ impl Seat {
             match op {
                 Op::Motion { x, y } => {
                     let (u, v) = self.layout.relative(x, y)?;
-                    self.pointer
-                        .motion_absolute(t, u, v, self.layout.width, self.layout.height);
+                    if !releasing {
+                        self.cursor.check(self.compositor.cursor()?)?;
+                    }
+                    // Aim at pixel centers so normalized coordinates cannot round down a pixel.
+                    self.pointer.motion_absolute(
+                        t,
+                        2 * u + 1,
+                        2 * v + 1,
+                        2 * self.layout.width,
+                        2 * self.layout.height,
+                    );
                     self.pointer.frame();
                     self.queue.roundtrip(&mut Events::default()).map_err(err)?;
-                    let (px, py) = self.compositor.cursor()?;
-                    self.last.set((px, py));
-                    if (px - x.floor() as i32).abs() > 1 || (py - y.floor() as i32).abs() > 1 {
-                        return Err("pointer did not reach target".into());
-                    }
+                    self.cursor
+                        .motion((x.floor() as i32, y.floor() as i32), self.compositor.cursor()?)?;
                 }
                 Op::Button { button, press } => {
-                    if press && self.compositor.cursor()? != self.last.get() {
-                        return Err("user moved pointer".into());
+                    if !releasing {
+                        self.cursor.check(self.compositor.cursor()?)?;
                     }
                     self.pointer.button(
                         t,
@@ -343,6 +363,7 @@ impl Seat {
                     self.pointer.frame();
                 }
                 Op::Scroll { x_button, count } => {
+                    self.cursor.check(self.compositor.cursor()?)?;
                     let axis = if x_button < 6 {
                         Axis::VerticalScroll
                     } else {
@@ -370,7 +391,7 @@ impl Seat {
                     }
                 }
                 Op::Sleep { ms } => {
-                    self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+                    self.queue.flush().map_err(err)?;
                     std::thread::sleep(Duration::from_millis(ms));
                 }
             }
@@ -383,7 +404,12 @@ impl Seat {
         if names.is_empty() {
             return Ok(names);
         }
-        let events = if back {
+        // Do not pull the pointer away from a user who has taken over.
+        let events = if back
+            && self.held.button_held()
+            && !self.cursor.interrupted.get()
+            && self.compositor.cursor().ok() == Some(self.cursor.last.get())
+        {
             self.held.let_go_events()
         } else {
             self.held.release_events()
@@ -397,6 +423,7 @@ impl Seat {
         self.keyboard.modifiers(0, 0, 0, 0);
         self.mods = 0;
         self.held.clear();
+        self.cursor.dragging.set(false);
         self.queue.roundtrip(&mut Events::default()).map_err(err)?;
         failure.map_or(Ok(names), Err)
     }
@@ -404,22 +431,19 @@ impl Seat {
 
 impl Input for Seat {
     fn open(&mut self, name: &str) -> Result<String, String> {
-        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() || self.compositor.cursor()? != self.last.get() {
+        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() {
             return Err("desktop navigation interrupted".into());
         }
-        let result = self.compositor.open(&self.layout, name);
-        self.last.set(self.compositor.cursor()?);
-        result
+        self.cursor.check(self.compositor.cursor()?)?;
+        self.compositor.open(&self.cursor, &self.layout, name)
     }
 
     fn prepare_keyboard(&mut self, target: &freefall_client_core::protocol::KeyboardTarget) -> Result<(), String> {
-        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() || self.compositor.cursor()? != self.last.get() {
+        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() {
             return Err("keyboard input interrupted".into());
         }
-        if self.compositor.focus(&self.layout, target)? {
-            self.last.set(self.compositor.cursor()?);
-        }
-        Ok(())
+        self.cursor.check(self.compositor.cursor()?)?;
+        self.compositor.focus(&self.cursor, &self.layout, target)
     }
 
     fn name(&self) -> &'static str {
@@ -437,15 +461,25 @@ impl Input for Seat {
         if self.compositor.layout()? != self.layout {
             return Err("display layout changed, restart Live".into());
         }
-        if self.compositor.cursor()? != self.last.get() {
-            return Err("user moved pointer".into());
-        }
+        self.cursor.check(self.compositor.cursor()?)?;
         if let [PlannedEvent::Unicode { text }] = events {
             input::ops(events)?;
             if self.insert(text)? {
                 return Ok("wayland-input-method");
             }
         }
+        let paced;
+        let events = if events.iter().any(|e| {
+            matches!(
+                e,
+                PlannedEvent::MouseMove { .. } | PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. }
+            )
+        }) {
+            paced = input::paced_pointer(events, &self.held, self.cursor.last.get());
+            &paced[..]
+        } else {
+            events
+        };
         for e in events {
             if let PlannedEvent::MouseMove { x, y } = e {
                 self.layout.relative(*x, *y)?;
@@ -477,6 +511,36 @@ impl Input for Seat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::safety::{Decision, InputArbiter};
+
+    #[test]
+    fn drag_checks_every_step_and_latches_a_one_pixel_takeover() {
+        let cursor = Cursor::default();
+        cursor.dragging.set(true);
+        for x in 1..=12 {
+            cursor.check((x - 1, 0)).unwrap();
+            cursor.motion((x, 0), (x, 0)).unwrap();
+            assert_eq!(observed_motion(&cursor, (x, 0)), None);
+        }
+        assert!(cursor.check((13, 0)).is_err());
+        assert!(cursor.check((12, 0)).is_err());
+        cursor.dragging.set(false);
+        let kind = observed_motion(&cursor, (12, 0)).unwrap();
+        let event = UserEvent { kind, tag: 0, t: 1.0 };
+        assert_eq!(InputArbiter::new().observe(event, true), Decision::Interrupt);
+        assert_eq!(observed_motion(&cursor, (12, 0)), None);
+        assert!(cursor.motion((14, 0), (15, 0)).is_err());
+        assert_eq!(cursor.last.get(), (14, 0));
+    }
+
+    #[test]
+    fn movement_between_hold_and_release_preserves_the_commanded_point() {
+        let cursor = Cursor::default();
+        cursor.dragging.set(true);
+        assert_eq!(observed_motion(&cursor, (1, 0)), Some(UserEventKind::PointerTakeover));
+        assert_ne!(cursor.last.get(), (1, 0));
+    }
+
     #[test]
     fn text_does_not_trigger_media_or_editing_keys() {
         let keys = key_slots("Caffè e tè, perché sì! € →".chars().map(u32::from)).unwrap();

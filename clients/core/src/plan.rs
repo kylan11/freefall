@@ -137,6 +137,9 @@ impl Held {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
+    pub fn button_held(&self) -> bool {
+        !self.buttons.is_empty()
+    }
     pub fn keys(&self) -> &[String] {
         &self.keys
     }

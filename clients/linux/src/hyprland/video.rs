@@ -16,7 +16,30 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-type Latest = Mutex<Option<(Instant, Vec<u8>)>>;
+struct Snapshot {
+    captured: Instant,
+    jpeg: Vec<u8>,
+    displays: Vec<Instant>,
+}
+
+type Latest = Mutex<Option<Snapshot>>;
+
+fn presentation(hi: u32, lo: u32, ns: u32, now: Instant, clock: Duration) -> Instant {
+    // Screencopy allows an arbitrary clock epoch. Only use plausible monotonic times.
+    let stamp = Duration::new((u64::from(hi) << 32) | u64::from(lo), ns);
+    clock
+        .checked_sub(stamp)
+        .filter(|age| *age < Duration::from_secs(5))
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
+}
+
+fn row_offset(layout: &Layout, id: usize, row: usize) -> usize {
+    let output = &layout.outputs[id];
+    let x = (output.x - layout.x) as usize;
+    let y = (output.y - layout.y) as usize + row;
+    4 * (y * layout.width as usize + x)
+}
 
 struct Buffer {
     object: wl_buffer::WlBuffer,
@@ -30,7 +53,7 @@ struct Head {
     name: String,
     buffer: Option<Buffer>,
     inverted: bool,
-    ready: bool,
+    captured: Option<Instant>,
 }
 
 struct Stream {
@@ -138,10 +161,7 @@ impl Stream {
                 row
             }) * b.stride;
             let src = &b.data[at..at + out.width as usize * 4];
-            let dst = 4
-                * ((out.y - self.layout.y) as usize * self.layout.width as usize
-                    + row * self.layout.width as usize
-                    + (out.x - self.layout.x) as usize);
+            let dst = row_offset(&self.layout, id, row);
             let dst = &mut self.pixels[dst..dst + src.len()];
             match b.format {
                 Xrgb8888 | Argb8888 => dst.copy_from_slice(src),
@@ -184,7 +204,7 @@ impl Stream {
             copy::Event::BufferDone => {
                 let head = &self.heads[id];
                 let buf = &head.buffer.as_ref().ok_or("compositor does not offer SHM")?.object;
-                if head.ready {
+                if head.captured.is_some() {
                     frame.copy_with_damage(buf);
                 } else {
                     frame.copy(buf);
@@ -193,9 +213,15 @@ impl Stream {
             copy::Event::Flags {
                 flags: WEnum::Value(flags),
             } => self.heads[id].inverted = flags.contains(copy::Flags::YInvert),
-            copy::Event::Ready { .. } => {
+            copy::Event::Ready {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let now = Instant::now();
+                let clock = Duration::from_micros(gio::glib::monotonic_time() as u64);
+                self.heads[id].captured = Some(presentation(tv_sec_hi, tv_sec_lo, tv_nsec, now, clock));
                 self.copy_pixels(id)?;
-                self.heads[id].ready = true;
                 frame.destroy();
                 self.request(id, q);
             }
@@ -227,7 +253,7 @@ impl Stream {
                     name: String::new(),
                     buffer: None,
                     inverted: false,
-                    ready: false,
+                    captured: None,
                 });
             }
         }
@@ -248,17 +274,18 @@ impl Stream {
         let mut encoder = Compressor::new().map_err(err)?;
         encoder.set_quality(89).map_err(err)?;
         encoder.set_subsamp(Subsamp::Sub2x2).map_err(err)?;
-        let mut due = Instant::now();
         loop {
             queue.blocking_dispatch(&mut s).map_err(err)?;
             if let Some(e) = s.error.take() {
                 return Err(e);
             }
-            if !s.changed || s.heads.iter().any(|h| !h.ready) {
+            if !s.changed || s.heads.iter().any(|h| h.captured.is_none()) {
                 continue;
             }
             s.changed = false;
-            let received = Instant::now();
+            let due = Instant::now() + Duration::from_millis(75);
+            let displays: Vec<_> = s.heads.iter().filter_map(|h| h.captured).collect();
+            let captured = *displays.iter().max().unwrap();
             let width = s.layout.width as usize;
             let image = Image {
                 pixels: &s.pixels[..],
@@ -268,14 +295,16 @@ impl Stream {
                 format: PixelFormat::BGRX,
             };
             let jpeg = encoder.compress_to_vec(image).map_err(err)?;
-            *latest.lock().map_err(err)? = Some((received, jpeg));
+            *latest.lock().map_err(err)? = Some(Snapshot {
+                captured,
+                jpeg,
+                displays,
+            });
             match tx.try_send(Ok(())) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
-            due += Duration::from_millis(75);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            due = Instant::now();
         }
     }
 }
@@ -298,11 +327,13 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for Stream {
 pub struct Desktop {
     layout: Layout,
     video: Receiver<Result<(), String>>,
+    trace: bool,
+    seq: u32,
     latest: Arc<Latest>,
 }
 
 impl Desktop {
-    pub fn start(layout: Layout) -> Result<Self, String> {
+    pub fn start(layout: Layout, trace: bool) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         let target = layout.clone();
         let latest = Arc::new(Mutex::new(None));
@@ -316,6 +347,8 @@ impl Desktop {
         Ok(Self {
             layout,
             video: rx,
+            trace,
+            seq: 0,
             latest,
         })
     }
@@ -346,11 +379,23 @@ impl Capture for Desktop {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return Err("video stream disconnected".into()),
         }
-        Ok(self.latest.lock().map_err(err)?.take().map(|(received, jpeg)| {
+        let snapshot = self.latest.lock().map_err(err)?.take();
+        Ok(snapshot.map(|snapshot| {
+            if self.trace {
+                self.seq += 1;
+                let now = Instant::now();
+                let clock = super::ts_ms();
+                let captured_ms: Vec<_> = snapshot
+                    .displays
+                    .iter()
+                    .map(|at| clock - now.duration_since(*at).as_secs_f64() * 1000.)
+                    .collect();
+                super::emit(serde_json::json!({"event":"frame","seq":self.seq,"display_captured_ms":captured_ms}));
+            }
             (
-                received,
+                snapshot.captured,
                 Frame {
-                    jpeg,
+                    jpeg: snapshot.jpeg,
                     width: self.layout.width,
                     height: self.layout.height,
                     owner: None,
@@ -364,10 +409,36 @@ impl Capture for Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn rows_align_with_the_signed_input_map() {
+        let layout = super::super::layout::dual_layout();
+        let displays = layout.displays();
+        assert_eq!(displays[0].origin, [760., -1080.]);
+        assert_eq!(displays[1].origin, [0., 0.]);
+        assert_eq!(row_offset(&layout, 0, 0), 4 * 760);
+        assert_eq!(row_offset(&layout, 0, 1079) + 4 * 1920, 4 * (1079 * 3440 + 2680));
+        assert_eq!(row_offset(&layout, 1, 0), 4 * 1080 * 3440);
+        assert_eq!(row_offset(&layout, 1, 1439) + 4 * 3440, 4 * 2520 * 3440);
+    }
+
+    #[test]
+    fn presentation_excludes_copy_and_encode_delays_and_rejects_foreign_clocks() {
+        let now = Instant::now();
+        let clock = Duration::from_secs(60);
+        let stamp = presentation(0, 59, 980_000_000, now, clock);
+        assert_eq!(now - stamp, Duration::from_millis(20));
+        assert_eq!(presentation(0, 0, 0, now, clock), now);
+        assert_eq!(presentation(1, 60, 0, now, clock), now);
+    }
+
+    #[test]
     fn a_capture_cannot_be_submitted_twice_or_disguise_a_disconnected_stream() {
         let (tx, rx) = mpsc::sync_channel(1);
         let stamp = Instant::now();
-        let latest = Arc::new(Mutex::new(Some((stamp, vec![1, 2]))));
+        let latest = Arc::new(Mutex::new(Some(Snapshot {
+            captured: stamp,
+            jpeg: vec![1, 2],
+            displays: vec![stamp],
+        })));
         let layout = Layout {
             outputs: vec![],
             x: 0,
@@ -383,6 +454,8 @@ mod tests {
         let mut desktop = Desktop {
             layout,
             video: rx,
+            trace: false,
+            seq: 0,
             latest,
         };
         let (captured, image) = desktop.try_grab(1, &plan).unwrap().unwrap();
