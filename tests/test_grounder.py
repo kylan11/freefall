@@ -104,3 +104,20 @@ def test_locate_uses_crop_refinement_and_guards_edge_jumps():
     pt3 = asyncio.run(g.locate("[upper] play icon", frame))
     assert calls == [(1920, 1080)]
     assert pt3 == (760 + 960, 540)
+
+
+def test_locate_reuses_identical_view_bytes_for_same_frame_seq():
+    frame = _dual_frame()
+    g = LocalVLMGrounder(refine_ultrawide=False)
+    g._client = object()  # type: ignore[assignment]
+    seen_bytes: list[bytes] = []
+
+    async def capture_query(jpeg: bytes, prompt: str):
+        seen_bytes.append(jpeg)
+        return (200, 300), 50.0, '{"action":"left_click","coordinate":[200,300]}'
+
+    g._query = capture_query  # type: ignore[method-assign]
+    asyncio.run(g.locate("[lower] orange dot", frame))
+    asyncio.run(g.locate("[lower] blue dot", frame))
+    assert len(seen_bytes) == 2
+    assert seen_bytes[0] is seen_bytes[1]

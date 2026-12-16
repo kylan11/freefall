@@ -226,6 +226,8 @@ class LocalVLMGrounder:
         self._proc: asyncio.subprocess.Process | None = None
         self._client: httpx.AsyncClient | None = None
         self._lock = asyncio.Lock()
+        self._cached_rgb: tuple[int, Image.Image] | None = None
+        self._cached_view: tuple[tuple[int, int, int, int, int], bytes] | None = None
         self.last_timing: dict[str, Any] = {}
 
     async def start(self) -> None:
@@ -340,16 +342,27 @@ class LocalVLMGrounder:
         hint, desc = parse_display_hint(target)
         rects = display_rects(frame)
         chosen = select_display(hint, rects)
-        with Image.open(BytesIO(frame.jpeg)) as full_im:
-            rgb = full_im.convert("RGB")
+        if self._cached_rgb is not None and self._cached_rgb[0] == frame.seq and frame.seq > 0:
+            rgb = self._cached_rgb[1]
+        else:
+            with Image.open(BytesIO(frame.jpeg)) as full_im:
+                rgb = full_im.convert("RGB")
+            if frame.seq > 0:
+                self._cached_rgb = (frame.seq, rgb)
+                self._cached_view = None
         if chosen is not None:
             bx, by, bw, bh = chosen.x, chosen.y, chosen.w, chosen.h
-            view = rgb.crop((bx, by, bx + bw, by + bh))
         else:
             bx, by, bw, bh = 0, 0, rgb.width, rgb.height
-            view = rgb
 
-        view_jpeg = _encode_jpeg(view, quality=90)
+        view_key = (frame.seq, bx, by, bw, bh)
+        if self._cached_view is not None and self._cached_view[0] == view_key and frame.seq > 0:
+            view_jpeg = self._cached_view[1]
+        else:
+            view = rgb.crop((bx, by, bx + bw, by + bh)) if chosen is not None else rgb
+            view_jpeg = _encode_jpeg(view, quality=90)
+            if frame.seq > 0:
+                self._cached_view = (view_key, view_jpeg)
         prompt1 = f"Locate the center of: {desc}"
         async with self._lock:
             pt1, ms1, raw1 = await self._query(view_jpeg, prompt1)
