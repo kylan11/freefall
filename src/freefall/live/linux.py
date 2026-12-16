@@ -71,7 +71,9 @@ async def run(args) -> int:
     elif args.mic:
         flags.append("--mic")
 
-    trace = args.json and os.environ.get("FREEFALL_LIVE_TIMINGS") == "1"
+    trace = args.json and os.environ.get("FREEFALL_LIVE_PANEL") != "1"
+    if trace:
+        flags.append("--json")
 
     def write_json_line(payload: dict) -> None:
         sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
@@ -160,7 +162,7 @@ def main() -> int:
             os.execve(
                 shell,
                 [shell, "--no-duplicate", "--path", str(path)],
-                {**os.environ, "FREEFALL_LIVE_WORKER": json.dumps(worker)},
+                {**os.environ, "FREEFALL_LIVE_WORKER": json.dumps(worker), "FREEFALL_LIVE_PANEL": "1"},
             )
         return asyncio.run(run(args))
     except KeyboardInterrupt:
