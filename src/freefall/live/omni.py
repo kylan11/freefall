@@ -94,6 +94,8 @@ class OmniBackend:
         self._chunk_bytes = self.audio_rate * chunk_ms // 1000 * 2
         self._audio = bytearray()
         self._previous: dict[DisplayRect, Image.Image] = {}
+        self._last_frame_t: dict[str, float] = {}
+        self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "0.45"))
         self._hints: dict[str, str] = {}
 
     def attach(self, session) -> None:
@@ -206,13 +208,19 @@ class OmniBackend:
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         changes = await asyncio.to_thread(_changed_displays, frame, self._previous, self._displays(frame))
+        sent = False
         for r, sample, (w, h), jpeg in changes:
             # The engine has two slots. Keep physical hints for the grounder.
             slot = "lower" if r.label in ("lower", "right") else "upper"
+            prev_t = self._last_frame_t.get(slot, -1e9)
+            if frame.t > 0 and prev_t > 0 and frame.t - prev_t < self._frame_gap_s:
+                continue
             self._hints[slot] = "1" if r.label == "primary" else r.label
             await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
             self._previous[r] = sample
-        return bool(changes)
+            self._last_frame_t[slot] = frame.t
+            sent = True
+        return sent
 
     async def send_text(self, text: str) -> None:
         if text.strip() not in ("/mic on", "/mic off"):
@@ -303,6 +311,7 @@ class OmniBackend:
                 return
         self._advance()
         self._in_flight[self.call_id] = msg.get("call") or line
+        emit_telemetry("omni_action", call=self._in_flight[self.call_id], line=line)
         self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": [line]}))
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
@@ -327,7 +336,9 @@ class OmniBackend:
                 label=frame.label,
                 meta={**(frame.meta if isinstance(frame.meta, dict) else {}), "displays": displays},
             )
-        return await self.grounder.locate(target, frame)
+        pt = await self.grounder.locate(target, frame)
+        emit_telemetry("grounder", target=target, point=list(pt) if pt else None, timing=getattr(self.grounder, "last_timing", {}))
+        return pt
 
     async def close(self) -> None:
         if self._closed:
