@@ -1,0 +1,17 @@
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 28c7666..8f917a6 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -1347,3 +1347,3 @@ struct llama_moe_slot_runtime::impl {
+     void apply_experts_nocache(bool on) {
+-#ifndef _WIN32
++#ifdef F_NOCACHE
+         std::lock_guard<std::mutex> lock(fd_mutex);
+@@ -1374,2 +1374,3 @@ struct llama_moe_slot_runtime::impl {
+         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++#ifdef F_NOCACHE
+         if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+@@ -1377,2 +1378,3 @@ struct llama_moe_slot_runtime::impl {
+         }
++#endif
+ #endif

@@ -102,8 +102,13 @@ def make_exe(path: Path, mode=0o755) -> Path:
 
 
 @posix_only
-def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
+def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path, monkeypatch):
     home = tmp_path / "home"
+    # A system-wide Codex install must not supply the missing executable in this fixture.
+    trusted = chatgpt.trusted_executable
+    monkeypatch.setattr(
+        chatgpt, "trusted_executable", lambda p: trusted(p) if Path(p).is_relative_to(tmp_path) else None
+    )
     exe = make_exe(home / ".local/bin/codex")
     # The GUI app's bare PATH has no codex; ~/.local/bin is searched too.
     assert chatgpt.find_codex(None, env={"PATH": "/usr/bin:/bin"}, home=home) == str(exe)

@@ -340,7 +340,13 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
-            await self.backend.send_audio(pcm, 24000)
+            try:
+                await self.backend.send_audio(pcm, 24000)
+            except Exception as exc:
+                if not getattr(self.backend, "local_planner", False):
+                    raise
+                await self.s.emit("error", code="local_audio", message=str(exc)[:200])
+                return
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
@@ -353,6 +359,18 @@ class LiveAgent:
         """Change-gated frames at <= the backend's fps (paced by activity);
         crops of small changes for backends that bill each image separately."""
         ring = self.s.ring
+        if getattr(self.backend, "local_planner", False):
+            seq = 0
+            while True:
+                frame = await ring.wait_for(lambda f, after=seq: f.seq > after, timeout=5)
+                if frame is None:
+                    continue
+                seq = frame.seq
+                if frame.changed or not self.metrics.frames_sent:
+                    await self.backend.send_frame(frame)
+                    self.metrics.frames_sent += 1
+                else:
+                    self.metrics.frames_skipped += 1
         last_seq, last_sent, prev = 0, -1e9, None
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
@@ -415,6 +433,15 @@ class LiveAgent:
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
+        local = getattr(self.backend, "local_planner", False)
+        reply_limit = 4096 if local else 400
+        if local:
+            if ev.kind == "tool_call":
+                if ev.call_id != self.backend.call_id:
+                    return
+                self.refs.clear()
+            for recent in (self.trace, self.metrics.tool_calls, self.metrics.speech_events, self.metrics.errors):
+                del recent[:-256]
         if ev.kind == "tool_call":
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
@@ -452,10 +479,12 @@ class LiveAgent:
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
-            await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
+            await s.emit("live.transcript", role="agent", text=self.agent_text[-reply_limit:], final=False)
         elif ev.kind == "audio_out":
             if self.speak:
                 await s.emit_media(3, ev.audio)
+        elif ev.kind == "agent_activity":
+            await s.emit("live.activity", who="agent", active=ev.active)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
@@ -470,12 +499,14 @@ class LiveAgent:
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                await s.emit("live.transcript", role="agent", text=self.agent_text[-reply_limit:], final=True)
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            if getattr(self.backend, "local_planner", False):
+                await s.emit("error", code="local_live", message=ev.text[:200])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -490,7 +521,10 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            if getattr(self.backend, "local_planner", False) and ev.name == "act":
+                result = await self.tool_act(**ev.args, request_id=ev.call_id)
+            else:
+                result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
@@ -587,7 +621,7 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def tool_act(self, lines: list[str] | str = ()) -> dict:
+    async def tool_act(self, lines: list[str] | str = (), *, request_id: str | None = None) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -617,6 +651,8 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    if request_id is not None and request_id != getattr(self.backend, "call_id", None):
+                        return {"ok": False, "done": done, "error": "cancelled"}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)

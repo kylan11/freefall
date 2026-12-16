@@ -53,8 +53,39 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-pub struct WsTransport {
-    ws: WebSocket<TcpStream>,
+pub struct WsTransport<S = TcpStream> {
+    ws: WebSocket<S>,
+}
+
+trait Timed: std::io::Read + std::io::Write {
+    fn timeout(&self, duration: Duration) -> std::io::Result<()>;
+}
+
+impl Timed for TcpStream {
+    fn timeout(&self, duration: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(duration))
+    }
+}
+
+#[cfg(unix)]
+impl Timed for std::os::unix::net::UnixStream {
+    fn timeout(&self, duration: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(duration))
+    }
+}
+
+#[cfg(unix)]
+impl WsTransport<std::os::unix::net::UnixStream> {
+    pub fn local(path: &std::path::Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())?;
+        stream.timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(650)))
+            .map_err(|e| e.to_string())?;
+        let url = format!("ws://localhost{SESSION_PATH}");
+        let (ws, _) = tungstenite::client::client(url.as_str(), stream).map_err(|e| e.to_string())?;
+        Ok(WsTransport { ws })
+    }
 }
 
 impl WsTransport {
@@ -68,7 +99,7 @@ impl WsTransport {
     }
 }
 
-impl Transport for WsTransport {
+impl<S: Timed> Transport for WsTransport<S> {
     fn send_text(&mut self, text: String) -> Result<(), String> {
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
     }
@@ -78,7 +109,7 @@ impl Transport for WsTransport {
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         self.ws
             .get_mut()
-            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+            .timeout(timeout.max(Duration::from_millis(1)))
             .map_err(|e| e.to_string())?;
         loop {
             return match self.ws.read() {

@@ -250,6 +250,7 @@ class Session:
         self.stopping = False
         self.stopped = set()
         self.state = {}
+        self.desktop_update = asyncio.Event()
         self.state_t = 0.0  # monotonic time of the last client.state
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
@@ -654,6 +655,8 @@ class Session:
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
             case "input.audio.end":
+                if self.live is not None and getattr(self.live.backend, "local_planner", False):
+                    return
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
@@ -681,6 +684,11 @@ class Session:
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
+                if self.live is not None and getattr(self.live.backend, "local_planner", False):
+                    if d.get("replay") or d.get("routine_only"):
+                        raise ValueError("routine replay is not available during local Live")
+                    await self.live.backend.send_text(d["text"])
+                    return
                 self.request_pointer = _point(d.get("pointer"))
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):
@@ -703,8 +711,11 @@ class Session:
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
                 self.state.pop("ax_focus", None)
+                self.state.pop("visible_windows", None)
+                self.state.pop("workspaces", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                self.desktop_update.set()
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
@@ -718,7 +729,14 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                local_live = self.live is not None and getattr(self.live.backend, "local_planner", False)
+                await self.stop(notify=not local_live)
+                if local_live:
+                    # Acknowledge every takeover, including a second stop while already paused.
+                    self.held.clear()
+                    self.status = "Paused"
+                    await self.emit("computer.label.updated", label=self.status)
+                    await self.publish_tasks()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -733,6 +751,8 @@ class Session:
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
             case "answer.insert":
+                if self.live is not None and getattr(self.live.backend, "local_planner", False):
+                    raise ValueError("answer insertion is unavailable during local Live")
                 await self.insert_answer(d.get("text"))
             case "draw.event":
                 self.draw_event(d)
@@ -895,7 +915,7 @@ class Session:
         # ax_focus (app text: a name and dialog text) is for the safety gate
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
-        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
+        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent", "visible_windows", "workspaces", "applications")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
@@ -1246,7 +1266,7 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
+        if voice_stays_local(cfg) and split_spec(spec)[0] not in {"fake", "minicpm"}:
             # Live streams the microphone to its model; "voice stays on this
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
             await self.emit(
@@ -1260,13 +1280,17 @@ class Session:
         try:
             backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
             grounder = None
-            if cfg.grounder:
+            local = getattr(backend, "local_planner", False)
+            if local:
+                backend.attach(self)
+                grounder = backend
+            elif cfg.grounder:
                 try:
                     grounder = ProviderGrounder(cfg.grounder, cfg)
                 except Exception:
                     grounder = None
-            ax = self.ax_query if "ax.query" in self.capabilities else None
-            decider = get_decider(cfg.decider, cfg)
+            ax = self.ax_query if "ax.query" in self.capabilities and not local else None
+            decider = get_decider("local" if local else cfg.decider, cfg)
             elements = self.elements if self.target_app and not self.local else None
             resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
             agent = LiveAgent(self, backend, resolver, decider, speak=speak)
@@ -1373,6 +1397,8 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
+                if self.live is not None and getattr(self.live.backend, "local_planner", False):
+                    return await self.brain(model=NoModel(), decider="local").raw(lines)
                 return await self.brain().raw(lines)
             finally:
                 await self.label("Listening")
@@ -1426,6 +1452,8 @@ class Session:
             self.drop_audio()
             self.audio_overflow = False
             if self.live is not None:
+                if getattr(self.live.backend, "local_planner", False):
+                    self.live.backend.interrupt()
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()

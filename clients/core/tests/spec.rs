@@ -154,6 +154,24 @@ fn client_payloads_fit_the_spec() {
         &s,
         "ClientState",
         &ClientState {
+            desktop: DesktopState {
+                applications: Some(vec![]),
+                workspaces: vec![WorkspaceInfo {
+                    name: "1".into(),
+                    display: 1,
+                    visible: true,
+                    focused: true,
+                    windows: vec![],
+                }],
+                visible_windows: vec![VisibleWindow {
+                    handle: "reader".into(),
+                    display: 1,
+                    focused: true,
+                    app: "Reader".into(),
+                    title: "Guide".into(),
+                    bounds: [0, 0, 800, 600],
+                }],
+            },
             held: vec![],
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },

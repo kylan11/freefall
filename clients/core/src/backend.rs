@@ -4,6 +4,7 @@
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
+use std::time::Instant;
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -31,6 +32,12 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+
+    /// Streaming backends return None when no new pixels have arrived.
+    fn try_grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<(Instant, Frame)>, String> {
+        let captured = Instant::now();
+        Ok(Some((captured, self.grab(display, plan)?)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +58,14 @@ pub trait Accessibility {
 }
 
 pub trait Input {
+    fn open(&mut self, _name: &str) -> Result<String, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+
+    fn prepare_keyboard(&mut self, _target: &crate::protocol::KeyboardTarget) -> Result<(), String> {
+        Err("window-bound keyboard input unavailable".into())
+    }
+
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// Post events. Background mode delivers to `target` only (no pointer

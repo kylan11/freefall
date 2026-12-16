@@ -1,0 +1,488 @@
+use super::layout::{Compositor, Layout, err};
+use crate::{
+    input::{self, Op},
+    keysyms, monitor,
+};
+use freefall_client_core::backend::Input;
+use freefall_client_core::plan::{Held, PlannedEvent};
+use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::protocol::Mode;
+use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::session::UserMonitor;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{
+    wl_pointer::{Axis, ButtonState},
+    wl_registry, wl_seat,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+    zwp_input_method_v2::{Event, ZwpInputMethodV2},
+};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+
+#[derive(Default)]
+struct Events {
+    serial: u32,
+    active: bool,
+    ready: bool,
+    sensitive: bool,
+    unavailable: bool,
+}
+
+impl Dispatch<ZwpInputMethodV2, ()> for Events {
+    fn event(s: &mut Self, _: &ZwpInputMethodV2, event: Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            Event::Activate => {
+                s.active = true;
+                s.ready = false;
+            }
+            Event::Deactivate => {
+                s.active = false;
+                s.ready = false;
+            }
+            Event::Unavailable => s.unavailable = true,
+            Event::ContentType { hint, purpose } => {
+                s.sensitive |= u32::from(hint) & 0xc0 != 0 || matches!(u32::from(purpose), 8 | 9);
+            }
+            Event::Done => {
+                s.serial += 1;
+                s.ready = s.active;
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(Events: ignore wl_seat::WlSeat);
+delegate_noop!(Events: ignore ZwpInputMethodManagerV2);
+delegate_noop!(Events: ignore ZwpVirtualKeyboardManagerV1);
+delegate_noop!(Events: ignore ZwpVirtualKeyboardV1);
+delegate_noop!(Events: ignore ZwlrVirtualPointerManagerV1);
+delegate_noop!(Events: ignore ZwlrVirtualPointerV1);
+
+pub struct Seat {
+    queue: EventQueue<Events>,
+    seat: wl_seat::WlSeat,
+    im: Option<ZwpInputMethodManagerV2>,
+    keyboard: ZwpVirtualKeyboardV1,
+    pointer: ZwlrVirtualPointerV1,
+    compositor: Compositor,
+    layout: Layout,
+    last: Rc<Cell<(i32, i32)>>,
+    held: Held,
+    mods: u32,
+    symbols: BTreeMap<u32, u32>,
+    start: Instant,
+    stop: Arc<AtomicBool>,
+}
+
+fn modifier(sym: u32) -> Option<u32> {
+    match sym {
+        0xffe1 | 0xffe2 => Some(1),
+        0xffe3 | 0xffe4 => Some(4),
+        0xffe9 | 0xffea => Some(8),
+        0xffeb | 0xffec => Some(64),
+        _ => None,
+    }
+}
+
+// Some apps interpret the physical evdev code even with a custom keymap (e.g. KEY_AGAIN).
+const LETTER_KEYS: [u32; 48] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36,
+    37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57,
+];
+
+fn key_slots(keys: impl IntoIterator<Item = u32>) -> Result<BTreeMap<u32, u32>, String> {
+    let mut keys: Vec<_> = keys.into_iter().filter(|k| modifier(*k).is_none()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut slots = BTreeMap::new();
+    let mut rest = Vec::new();
+    for sym in keys {
+        let keyboard = b"1234567890-=qwertyuiop[]asdfghjkl;'\x60\\zxcvbnm,./ ";
+        if let Some(i) = keyboard.iter().position(|&b| u32::from(b) == sym) {
+            slots.insert(sym, LETTER_KEYS[i]);
+        } else {
+            rest.push(sym);
+        }
+    }
+    let free: Vec<_> = LETTER_KEYS
+        .into_iter()
+        .filter(|key| !slots.values().any(|k| k == key))
+        .collect();
+    if free.len() < rest.len() {
+        return Err("too many key symbols".into());
+    }
+    slots.extend(rest.into_iter().zip(free));
+    Ok(slots)
+}
+
+impl Seat {
+    pub fn new(compositor: Compositor, layout: Layout, stop: Arc<AtomicBool>) -> Result<Self, String> {
+        let conn = Connection::connect_to_env().map_err(err)?;
+        let (globals, queue) = registry_queue_init::<Events>(&conn).map_err(err)?;
+        let q = queue.handle();
+        let k: ZwpVirtualKeyboardManagerV1 = globals.bind(&q, 1..=1, ()).map_err(err)?;
+        let p: ZwlrVirtualPointerManagerV1 = globals.bind(&q, 1..=2, ()).map_err(err)?;
+        let seat: wl_seat::WlSeat = globals.bind(&q, 1..=7, ()).map_err(err)?;
+        let keyboard = k.create_virtual_keyboard(&seat, &q, ());
+        let pointer = p.create_virtual_pointer(Some(&seat), &q, ());
+        let last = Rc::new(Cell::new(compositor.cursor()?));
+        let mut s = Self {
+            queue,
+            seat,
+            im: globals.bind(&q, 1..=1, ()).ok(),
+            keyboard,
+            pointer,
+            compositor,
+            layout,
+            last,
+            held: Held::default(),
+            mods: 0,
+            symbols: BTreeMap::new(),
+            start: Instant::now(),
+            stop,
+        };
+        s.keymap([0x20])?;
+        Ok(s)
+    }
+
+    pub fn monitor(&self) -> UserMonitor {
+        let start = self.start;
+        let last = self.last.clone();
+        let c = self.compositor.clone();
+        let stop = self.stop.clone();
+        let layout = self.layout.clone();
+        let mut previous = Instant::now();
+        Box::new(move || {
+            let now = start.elapsed().as_secs_f64();
+            if stop.load(Ordering::Relaxed) {
+                return monitor::stop_events(now).to_vec();
+            }
+            if previous.elapsed() < Duration::from_millis(16) {
+                return vec![];
+            }
+            previous = Instant::now();
+            let Ok(point) = c.cursor() else {
+                return monitor::stop_events(now).to_vec();
+            };
+            let old = last.replace(point);
+            if point == old {
+                return vec![];
+            }
+            if layout
+                .outputs
+                .iter()
+                .any(|o| (point.0 - o.x).abs() <= 2 && (point.1 - o.y).abs() <= 2)
+            {
+                return monitor::stop_events(now).to_vec();
+            }
+            vec![UserEvent {
+                kind: UserEventKind::MouseMove,
+                tag: 0,
+                t: now,
+            }]
+        })
+    }
+
+    fn keymap(&mut self, keys: impl IntoIterator<Item = u32>) -> Result<(), String> {
+        let symbols = key_slots(keys)?;
+        let mut codes = String::new();
+        let mut mapping = String::new();
+        for (sym, code) in &symbols {
+            let n = *code + 8;
+            codes.push_str(&format!("<K{n}> = {n};\n"));
+            mapping.push_str(&format!("key <K{n}> {{ [ 0x{sym:x} ] }};\n"));
+        }
+        let map = format!(
+            r#"xkb_keymap {{
+            xkb_keycodes {{ minimum=8; maximum=255; {codes} }};
+            xkb_types {{ include "complete" }};
+            xkb_compatibility {{ include "complete" }};
+            xkb_symbols {{ {mapping} }};
+        }};"#
+        );
+        let mut file = tempfile::tempfile().map_err(err)?;
+        file.write_all(map.as_bytes()).map_err(err)?;
+        file.write_all(&[0]).map_err(err)?;
+        self.keyboard.keymap(1, file.as_fd(), map.len() as u32 + 1);
+        self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+        self.symbols = symbols;
+        Ok(())
+    }
+
+    fn insert(&mut self, text: &str) -> Result<bool, String> {
+        let Some(manager) = &self.im else { return Ok(false) };
+        if text.is_empty() || text.len() > 4000 || text.contains('\0') || !self.held.is_empty() {
+            return Ok(false);
+        }
+        let focus = self.compositor.active()?;
+        let method = manager.get_input_method(&self.seat, &self.queue.handle(), ());
+        let mut state = Events::default();
+        let result = (|| {
+            let deadline = Instant::now() + Duration::from_millis(32);
+            loop {
+                self.queue.roundtrip(&mut state).map_err(err)?;
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err("stopped".into());
+                }
+                if state.unavailable || state.ready || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if self.compositor.active()? != focus || self.compositor.cursor()? != self.last.get() {
+                return Err("focus changed before text insertion".into());
+            }
+            if state.sensitive {
+                return Err("cannot insert text in a sensitive field".into());
+            }
+            if !state.ready || state.unavailable {
+                return Ok(false);
+            }
+            method.commit_string(text.to_owned());
+            method.commit(state.serial);
+            // The protocol has no insertion receipt. Never retype after committing.
+            self.queue.roundtrip(&mut state).map_err(err)?;
+            Ok(true)
+        })();
+        method.destroy();
+        self.queue.roundtrip(&mut state).map_err(err)?;
+        result
+    }
+
+    fn apply(&mut self, event: &PlannedEvent, releasing: bool) -> Result<(), String> {
+        let ops = input::ops(std::slice::from_ref(event))?;
+        if matches!(event, PlannedEvent::Unicode { .. }) {
+            for part in ops.chunks(2 * LETTER_KEYS.len()) {
+                self.prepare_keys(part)?;
+                self.dispatch(part, releasing)?;
+            }
+        } else {
+            self.dispatch(&ops, releasing)?;
+        }
+        self.held.apply(event);
+        Ok(())
+    }
+
+    fn prepare_keys(&mut self, ops: &[Op]) -> Result<(), String> {
+        let keys: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Key { keysym, .. } if modifier(*keysym).is_none() => Some(*keysym),
+                _ => None,
+            })
+            .collect();
+        if keys.iter().all(|key| self.symbols.contains_key(key)) {
+            return Ok(());
+        }
+        if !self.held.is_empty() {
+            return Err("cannot change the keymap during a chord".into());
+        }
+        self.keymap(keys)
+    }
+
+    fn dispatch(&mut self, ops: &[Op], releasing: bool) -> Result<(), String> {
+        for op in ops.iter().cloned() {
+            if !releasing && self.stop.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let t = self.start.elapsed().as_millis() as u32;
+            match op {
+                Op::Motion { x, y } => {
+                    let (u, v) = self.layout.relative(x, y)?;
+                    self.pointer
+                        .motion_absolute(t, u, v, self.layout.width, self.layout.height);
+                    self.pointer.frame();
+                    self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+                    let (px, py) = self.compositor.cursor()?;
+                    self.last.set((px, py));
+                    if (px - x.floor() as i32).abs() > 1 || (py - y.floor() as i32).abs() > 1 {
+                        return Err("pointer did not reach target".into());
+                    }
+                }
+                Op::Button { button, press } => {
+                    if press && self.compositor.cursor()? != self.last.get() {
+                        return Err("user moved pointer".into());
+                    }
+                    self.pointer.button(
+                        t,
+                        keysyms::evdev_button(button) as u32,
+                        if press {
+                            ButtonState::Pressed
+                        } else {
+                            ButtonState::Released
+                        },
+                    );
+                    self.pointer.frame();
+                }
+                Op::Scroll { x_button, count } => {
+                    let axis = if x_button < 6 {
+                        Axis::VerticalScroll
+                    } else {
+                        Axis::HorizontalScroll
+                    };
+                    let delta = if x_button == 4 || x_button == 6 {
+                        -(count as i32)
+                    } else {
+                        count as i32
+                    };
+                    self.pointer.axis_discrete(t, axis, 15.0 * delta as f64, delta);
+                    self.pointer.frame();
+                }
+                Op::Key { keysym, press } => {
+                    if let Some(bit) = modifier(keysym) {
+                        if press {
+                            self.mods |= bit;
+                        } else {
+                            self.mods &= !bit;
+                        }
+                        self.keyboard.modifiers(self.mods, 0, 0, 0);
+                    } else {
+                        let code = *self.symbols.get(&keysym).ok_or("unmapped key")?;
+                        self.keyboard.key(t, code, u32::from(press));
+                    }
+                }
+                Op::Sleep { ms } => {
+                    self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, back: bool) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        if names.is_empty() {
+            return Ok(names);
+        }
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        let mut failure = None;
+        for event in &events {
+            if let Err(e) = self.apply(event, true) {
+                failure = Some(e);
+            }
+        }
+        self.keyboard.modifiers(0, 0, 0, 0);
+        self.mods = 0;
+        self.held.clear();
+        self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+        failure.map_or(Ok(names), Err)
+    }
+}
+
+impl Input for Seat {
+    fn open(&mut self, name: &str) -> Result<String, String> {
+        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() || self.compositor.cursor()? != self.last.get() {
+            return Err("desktop navigation interrupted".into());
+        }
+        let result = self.compositor.open(&self.layout, name);
+        self.last.set(self.compositor.cursor()?);
+        result
+    }
+
+    fn prepare_keyboard(&mut self, target: &freefall_client_core::protocol::KeyboardTarget) -> Result<(), String> {
+        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() || self.compositor.cursor()? != self.last.get() {
+            return Err("keyboard input interrupted".into());
+        }
+        if self.compositor.focus(&self.layout, target)? {
+            self.last.set(self.compositor.cursor()?);
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "wayland"
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        if mode != Mode::Drive || target.is_some() {
+            return Err("full-screen Drive only".into());
+        }
+        if self.compositor.layout()? != self.layout {
+            return Err("display layout changed, restart Live".into());
+        }
+        if self.compositor.cursor()? != self.last.get() {
+            return Err("user moved pointer".into());
+        }
+        if let [PlannedEvent::Unicode { text }] = events {
+            input::ops(events)?;
+            if self.insert(text)? {
+                return Ok("wayland-input-method");
+            }
+        }
+        for e in events {
+            if let PlannedEvent::MouseMove { x, y } = e {
+                self.layout.relative(*x, *y)?;
+            }
+        }
+        if events.iter().any(|e| matches!(e, PlannedEvent::KeyDown { .. })) {
+            self.prepare_keys(&input::ops(events)?)?;
+        }
+        for e in events {
+            if let Err(e) = self.apply(e, false) {
+                let _ = self.release(true);
+                return Err(e);
+            }
+        }
+        self.queue.roundtrip(&mut Events::default()).map_err(err)?;
+        Ok("wayland")
+    }
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release(false)
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn text_does_not_trigger_media_or_editing_keys() {
+        let keys = key_slots("Caffè e tè, perché sì! € →".chars().map(u32::from)).unwrap();
+        assert_eq!(keys[&u32::from('a')], 30);
+        assert!(keys.values().all(|key| LETTER_KEYS.contains(key)));
+        assert_eq!(key_slots(0x100..0x130).unwrap().len(), 48);
+        assert!(key_slots(0x100..0x131).is_err());
+    }
+}

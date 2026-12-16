@@ -899,3 +899,62 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
 }
+
+#[test]
+fn live_stop_rejects_an_in_flight_click_until_pause_is_acknowledged() {
+    for takeover in [false, true] {
+        let (mut client, mut brain, handles) = drive_session();
+        brain.say("live.activity", json!({"who":"agent","active":true}));
+        client.pump(T).unwrap();
+        brain.say("computer.commands", json!({"cmds":[cmd("queued","click 60 60")]}));
+        if takeover {
+            assert_eq!(client.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+        } else {
+            client.interrupt_live().unwrap();
+        }
+        brain.expect("computer.input.nack");
+        client.pump(T).unwrap();
+        let reply = brain.expect("computer.command.results");
+        assert_eq!(reply["results"][0]["ok"], json!(false));
+        assert!(handles.posted.borrow().is_empty());
+        brain.say("computer.label.updated", json!({"label":"Paused"}));
+        client.pump(T).unwrap();
+        let accepted = command(&mut brain, &mut client, json!([cmd("next", "click 45 45")]));
+        assert_eq!(accepted[0]["ok"], json!(true));
+        assert!(!handles.posted.borrow().is_empty());
+    }
+}
+
+#[test]
+fn private_client_does_not_send_other_window_titles() {
+    let (mut client, mut brain, _) = session(Mode::DryRun, true);
+    client
+        .report_state(
+            vec![],
+            Point { x: 0., y: 0. },
+            None,
+            DesktopState {
+                applications: Some(vec![]),
+                workspaces: vec![WorkspaceInfo {
+                    name: "1".into(),
+                    display: 1,
+                    visible: true,
+                    focused: true,
+                    windows: vec![],
+                }],
+                visible_windows: vec![VisibleWindow {
+                    handle: "reader".into(),
+                    display: 1,
+                    focused: true,
+                    app: "Reader".into(),
+                    title: "Outside target".into(),
+                    bounds: [0, 0, 800, 600],
+                }],
+            },
+        )
+        .unwrap();
+    let data = brain.expect("client.state");
+    assert!(data.get("visible_windows").is_none());
+    assert!(data.get("applications").is_none());
+    assert!(data.get("workspaces").is_none());
+}

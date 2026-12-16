@@ -73,6 +73,8 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    live_busy: bool,
+    live_waiting_for_pause: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -105,6 +107,8 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            live_busy: false,
+            live_waiting_for_pause: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -182,6 +186,22 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    pub fn start_live(&mut self) -> Result<(), String> {
+        self.send(
+            ev::LIVE_START,
+            &json!({ "provider": "minicpm:MiniCPM-o-4_5", "speak": false }),
+        )
+    }
+
+    pub fn send_pcm(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -201,10 +221,10 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
-        let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let Some((at, frame)) = self.b.capture.try_grab(display, &plan)? else {
+            return Ok(false);
+        };
+        let captured = at.saturating_duration_since(self.started).as_secs_f64();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -304,6 +324,9 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                if l.label == "Paused" {
+                    self.live_waiting_for_pause = false;
+                }
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
@@ -353,7 +376,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveActivity(a) if a.who == brain::Speaker::Agent => self.live_busy = a.active,
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -369,6 +397,7 @@ impl<T: Transport> Client<T> {
             }
             if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
+                && !self.live_waiting_for_pause
             {
                 let now = Instant::now();
                 if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
@@ -414,7 +443,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        if self.stopped {
+        if self.stopped || self.live_waiting_for_pause {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
@@ -448,6 +477,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if let Some(window) = &c.keyboard {
+            if self.cfg.mode != Mode::Drive
+                || target.is_some()
+                || !matches!(line, Line::Press { .. } | Line::Type { .. })
+            {
+                return Err("window-bound keyboard input requires full-desktop Drive".into());
+            }
+            self.b.input.prepare_keyboard(window)?;
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
@@ -512,10 +550,8 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// Only a consenting full-desktop Drive session may launch apps.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -525,7 +561,11 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        if self.cfg.mode != Mode::Drive || !matches!(self.cfg.scope, CaptureScope::FullScreen { .. }) {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        }
+        let opened_app = self.b.input.open(name)?;
+        Ok(json!({ "via": "desktop", "opened_app": opened_app }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -608,7 +648,7 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let busy = interrupts && (self.live_busy || !self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -618,6 +658,20 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        if self.live_busy {
+            self.live_waiting_for_pause = true;
+        }
+        self.nack(scope)?;
+        Ok(d)
+    }
+
+    pub fn interrupt_live(&mut self) -> Result<(), String> {
+        self.live_waiting_for_pause = true;
+        self.nack(NackScope::UserInput)
+    }
+
+    fn nack(&mut self, scope: NackScope) -> Result<(), String> {
+        self.live_busy = false;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -635,8 +689,7 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -647,7 +700,22 @@ impl<T: Transport> Client<T> {
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
+        self.report_state(held, pointer, frontmost, DesktopState::default())
+    }
+
+    pub fn report_state(
+        &mut self,
+        held: Vec<String>,
+        pointer: Point,
+        frontmost: Option<TargetBinding>,
+        desktop: DesktopState,
+    ) -> Result<(), String> {
         let state = ClientState {
+            desktop: if matches!(self.cfg.scope, CaptureScope::FullScreen { .. }) {
+                desktop
+            } else {
+                DesktopState::default()
+            },
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,

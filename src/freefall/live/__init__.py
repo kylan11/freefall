@@ -26,8 +26,9 @@ __all__ = [
     "DEFAULT_LIVE",
 ]
 
-DEFAULT_LIVE = "gemini-live:gemini-4-live"
+DEFAULT_LIVE = "minicpm:MiniCPM-o-4_5"
 LIVE_VENDORS = {
+    "minicpm": "minicpm",
     "gemini-live": "gemini",
     "gemini": "gemini",
     "openai-realtime": "openai",

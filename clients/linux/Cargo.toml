@@ -16,6 +16,11 @@ path = "src/main.rs"
 # time, so it is off for plain builds (and for the cross check on macOS); the
 # Linux CI job and the AppImage turn it on.
 pipewire = ["dep:pipewire"]
+hyprland = [
+    "dep:gio",
+    "dep:wayland-client", "dep:wayland-protocols-wlr", "dep:wayland-protocols-misc",
+    "dep:tempfile", "dep:memmap2", "dep:turbojpeg", "dep:serde_json", "dep:signal-hook",
+]
 
 [dependencies]
 freefall-client-core.workspace = true
@@ -30,6 +35,15 @@ x11rb = { version = "=0.13.2", default-features = false, features = ["composite"
 zbus = { version = "=5.13.2", default-features = false, features = ["blocking-api", "async-io"] }
 pipewire = { version = "=0.9.2", optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
+wayland-client = { version = "=0.31.15", optional = true }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"], optional = true }
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"], optional = true }
+memmap2 = { version = "=0.9.12", optional = true }
+tempfile = { version = "=3.27.0", optional = true }
+turbojpeg = { version = "=1.6.0", default-features = false, features = ["pkg-config"], optional = true }
+gio = { version = "=0.21.5", optional = true }
+signal-hook = { version = "=0.4.6", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

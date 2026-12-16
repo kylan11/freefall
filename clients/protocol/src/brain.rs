@@ -159,6 +159,12 @@ pub struct AxFocus {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClientState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applications: Option<Vec<super::Application>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<super::WorkspaceInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_windows: Vec<super::VisibleWindow>,
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null.
     #[serde(default, skip_serializing_if = "Option::is_none")]

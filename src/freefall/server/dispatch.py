@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import uuid
@@ -265,6 +266,10 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
+        if cmd.verb in {"type", "press"} and getattr(s, "acting_owner", None) is asyncio.current_task():
+            backend = getattr(getattr(s, "live", None), "backend", None)
+            if getattr(backend, "local_planner", False) and getattr(backend, "keyboard", None):
+                item["keyboard"] = backend.keyboard
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.

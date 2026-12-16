@@ -77,6 +77,10 @@ dependencies = [
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
+omni = [
+  "numpy>=2.0",
+  "pillow>=10.0",
+]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
 # default dependencies: Freefall.dmg's brain ships with these pins (hashed in
 # scripts/brain-lock.txt) and install.sh adds them on Python 3.12 or 3.13.
@@ -101,6 +105,7 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
 
 [project.scripts]
 freefall = "freefall.cli:main"
+freefall-live = "freefall.live.linux:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -108,7 +113,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # tested_models.json: the providers catalog. update_keys.json: public keys that
 # sign the update manifest (design: src/freefall/update.py).
-freefall = ["tested_models.json", "update_keys.json"]
+freefall = ["tested_models.json", "update_keys.json", "live/panel/*.qml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
