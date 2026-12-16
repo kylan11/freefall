@@ -262,6 +262,11 @@ class LocalVLMGrounder:
             str(self.image_min_tokens),
             "--image-max-tokens",
             str(self.image_max_tokens),
+            "--offline",
+            "--fit",
+            "off",
+            "--reasoning",
+            "off",
             "--no-webui",
             "--no-warmup",
         ]
