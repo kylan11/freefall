@@ -498,3 +498,25 @@ def test_queued_multistep_actions_survive_new_call_until_cancel(tmp_path):
     asyncio.run(run())
     notes = [m for m in messages(path) if m["op"] == "note"]
     assert len(notes) == 1 and "clicked star" in notes[0]["text"]
+
+
+def test_frame_pacing_flushes_latest_resting_change(tmp_path, monkeypatch):
+    path = tmp_path / "wire"
+    monkeypatch.setenv("FREEFALL_OMNI_FRAME_GAP_S", "0.08")
+
+    def timed(lower, t):
+        base = dual_frame(lower)
+        return Frame(base.jpeg, base.width, base.height, t, meta=base.meta)
+
+    async def run():
+        async with running(path) as backend:
+            assert await backend.send_frame(timed(90, 1.0))
+            assert not await backend.send_frame(timed(120, 1.02))
+            assert not await backend.send_frame(timed(180, 1.04))
+            await asyncio.sleep(0.12)
+
+    asyncio.run(run())
+    frames = [m for m in messages(path) if m["op"] == "frame"]
+    assert [f["display"] for f in frames] == ["upper", "lower", "lower"]
+    with Image.open(BytesIO(base64.b64decode(frames[-1]["jpeg_b64"]))) as image:
+        assert image.getpixel((0, 0)) == (180, 180, 180)

@@ -95,6 +95,8 @@ class OmniBackend:
         self._audio = bytearray()
         self._previous: dict[DisplayRect, Image.Image] = {}
         self._last_frame_t: dict[str, float] = {}
+        self._pending_frames: dict[str, tuple[DisplayRect, Image.Image, int, int, str, float]] = {}
+        self._flush_tasks: dict[str, asyncio.Task] = {}
         self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "0.45"))
         self._hints: dict[str, str] = {}
 
@@ -206,6 +208,23 @@ class OmniBackend:
                 return raw
         return None
 
+    async def _emit_frame(
+        self, slot: str, r: DisplayRect, sample: Image.Image, w: int, h: int, jpeg: str, t: float
+    ) -> None:
+        self._hints[slot] = "1" if r.label == "primary" else r.label
+        await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
+        self._previous[r] = sample
+        self._last_frame_t[slot] = t
+
+    async def _flush_slot(self, slot: str, delay: float) -> None:
+        await asyncio.sleep(delay)
+        pending = self._pending_frames.pop(slot, None)
+        if pending is None or self._closed:
+            return
+        r, sample, w, h, jpeg, t = pending
+        with suppress(ConnectionError):
+            await self._emit_frame(slot, r, sample, w, h, jpeg, t)
+
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         changes = await asyncio.to_thread(_changed_displays, frame, self._previous, self._displays(frame))
         sent = False
@@ -213,12 +232,18 @@ class OmniBackend:
             # The engine has two slots. Keep physical hints for the grounder.
             slot = "lower" if r.label in ("lower", "right") else "upper"
             prev_t = self._last_frame_t.get(slot, -1e9)
-            if frame.t > 0 and prev_t > 0 and frame.t - prev_t < self._frame_gap_s:
+            remaining = self._frame_gap_s - (frame.t - prev_t) if frame.t > 0 and prev_t > 0 else 0.0
+            if remaining > 0:
+                self._pending_frames[slot] = (r, sample, w, h, jpeg, frame.t)
+                task = self._flush_tasks.get(slot)
+                if task is None or task.done():
+                    self._flush_tasks[slot] = asyncio.create_task(self._flush_slot(slot, remaining))
                 continue
-            self._hints[slot] = "1" if r.label == "primary" else r.label
-            await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
-            self._previous[r] = sample
-            self._last_frame_t[slot] = frame.t
+            self._pending_frames.pop(slot, None)
+            task = self._flush_tasks.pop(slot, None)
+            if task is not None and not task.done():
+                task.cancel()
+            await self._emit_frame(slot, r, sample, w, h, jpeg, frame.t)
             sent = True
         return sent
 
@@ -344,6 +369,14 @@ class OmniBackend:
         if self._closed:
             return
         self._closed = True
+        self._pending_frames.clear()
+        flushes = list(self._flush_tasks.values())
+        self._flush_tasks.clear()
+        for task in flushes:
+            if not task.done():
+                task.cancel()
+        if flushes:
+            await asyncio.gather(*flushes, return_exceptions=True)
         proc = self._proc
         if proc and proc.returncode is None:
             with suppress(ConnectionError):
