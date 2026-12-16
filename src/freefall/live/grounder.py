@@ -69,9 +69,10 @@ class DisplayRect:
     h: int
 
 
-def display_rects(frame: Frame) -> list[DisplayRect]:
+def display_rects(frame: Frame, displays: list[dict] | None = None) -> list[DisplayRect]:
     """Compute each physical display's rectangle inside the composite Frame."""
-    displays = frame.meta.get("displays") if isinstance(frame.meta, dict) else None
+    if displays is None:
+        displays = frame.meta.get("displays") if isinstance(frame.meta, dict) else None
     if not isinstance(displays, list) or not displays:
         return [DisplayRect(1, "display-1", "primary", 0, 0, frame.width, frame.height)]
     origin_x = min(float(d["origin"][0]) for d in displays)
@@ -343,13 +344,15 @@ class LocalVLMGrounder:
         raw = resp.json()["choices"][0]["message"]["content"]
         return parse_grounder_json(raw), ms, raw
 
-    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+    async def locate(
+        self, target: str, frame: Frame, *, displays: list[dict] | None = None
+    ) -> tuple[int, int] | None:
         """Locate `target` inside the already-captured live `frame`. Returns composite frame (x, y) or None."""
         if self._client is None:
             await self.start()
         t_start = time.perf_counter()
         hint, desc = parse_display_hint(target)
-        rects = display_rects(frame)
+        rects = display_rects(frame, displays=displays)
         chosen = select_display(hint, rects)
         if self._cached_rgb is not None and self._cached_rgb[0] == frame.seq and frame.seq > 0:
             rgb = self._cached_rgb[1]

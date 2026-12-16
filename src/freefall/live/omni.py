@@ -20,9 +20,9 @@ from .grounder import DisplayRect, LocalVLMGrounder, display_rects, parse_displa
 from .linux import emit_telemetry, executable
 
 
-def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image]):
+def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image], displays: list[dict] | None = None):
     changes = []
-    rects = display_rects(frame)
+    rects = display_rects(frame, displays=displays)
     if len(rects) > 2:
         raise ValueError("freefall-omni supports at most two displays")
     with Image.open(BytesIO(frame.jpeg)) as image:
@@ -192,8 +192,20 @@ class OmniBackend:
             del self._audio[: self._chunk_bytes]
             await self._send("audio", pcm_b64=base64.b64encode(chunk).decode("ascii"))
 
+    def _displays(self, frame: Frame) -> list[dict] | None:
+        meta = frame.meta.get("displays") if isinstance(frame.meta, dict) else None
+        if isinstance(meta, list) and meta:
+            return meta
+        if self._session is not None:
+            raw = getattr(self._session, "displays", None)
+            if isinstance(raw, dict) and raw:
+                return list(raw.values())
+            if isinstance(raw, list) and raw:
+                return raw
+        return None
+
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        changes = await asyncio.to_thread(_changed_displays, frame, self._previous)
+        changes = await asyncio.to_thread(_changed_displays, frame, self._previous, self._displays(frame))
         for r, sample, (w, h), jpeg in changes:
             # The engine has two slots. Keep physical hints for the grounder.
             slot = "lower" if r.label in ("lower", "right") else "upper"
@@ -294,13 +306,27 @@ class OmniBackend:
         self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": [line]}))
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+        displays = self._displays(frame)
         hint, desc = parse_display_hint(target)
         if desc == "center":
-            r = select_display(hint, display_rects(frame))
+            r = select_display(hint, display_rects(frame, displays=displays))
             if r is not None:
                 return r.x + r.w // 2, r.y + r.h // 2
         if self.grounder is None:
             return None
+        if displays and not (isinstance(frame.meta, dict) and frame.meta.get("displays")):
+            frame = Frame(
+                frame.jpeg,
+                frame.width,
+                frame.height,
+                frame.t,
+                seq=frame.seq,
+                display=frame.display,
+                changed=frame.changed,
+                diff=frame.diff,
+                label=frame.label,
+                meta={**(frame.meta if isinstance(frame.meta, dict) else {}), "displays": displays},
+            )
         return await self.grounder.locate(target, frame)
 
     async def close(self) -> None:
