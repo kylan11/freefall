@@ -176,7 +176,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut c = Client::new(cfg, transport, b);
     let session_start_ms = ts_ms() - c.now() * 1000.;
     if trace {
-        c.on_dispatch = Some(|id| emit(json!({"event":"dispatch","cmd_id":id})));
+        c.on_dispatch = Some(|id| emit(json!({"event":"action_dispatch","cmd_id":id})));
     }
     if let Some(m) = monitor {
         c.set_user_monitor(m);
