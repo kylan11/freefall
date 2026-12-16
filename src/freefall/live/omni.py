@@ -1,0 +1,322 @@
+"""Stream desktop media to freefall-omni and hand its actions to LiveAgent."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import time
+from contextlib import suppress
+from io import BytesIO
+from typing import AsyncIterator, Sequence
+
+from PIL import Image, ImageChops, ImageStat
+
+from ..commands import quote
+from ..types import Frame, ToolSpec
+from .base import LiveEvent, resample_pcm16
+from .grounder import DisplayRect, LocalVLMGrounder, display_rects, parse_display_hint, select_display
+from .linux import emit_telemetry, executable
+
+
+def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image]):
+    changes = []
+    rects = display_rects(frame)
+    if len(rects) > 2:
+        raise ValueError("freefall-omni supports at most two displays")
+    with Image.open(BytesIO(frame.jpeg)) as image:
+        for r in rects:
+            view = image.crop((r.x, r.y, r.x + r.w, r.y + r.h)).convert("RGB")
+            sample = view.resize((80, 45), Image.Resampling.BOX).convert("L")
+            last = previous.get(r)
+            if last is not None and ImageStat.Stat(ImageChops.difference(last, sample)).mean[0] < 2.0:
+                continue
+            view.thumbnail((840, 540), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            view.save(buf, "JPEG", quality=80)
+            changes.append((r, sample, view.size, base64.b64encode(buf.getvalue()).decode("ascii")))
+    return changes
+
+
+def _focus(target: str, state: dict) -> str:
+    wanted = target.strip().casefold()
+    spaces = state.get("workspaces", [])
+    if wanted.startswith("workspace "):
+        for space in spaces:
+            if wanted == "workspace " + space["name"].casefold():
+                return "workspace " + space["name"]
+        return "workspace " + target.strip().split(maxsplit=1)[1]
+    for window in state.get("visible_windows", []):
+        if any(wanted == window.get(key, "").casefold() for key in ("app", "class", "title")):
+            return "window " + window["handle"]
+    for space in spaces:
+        for app, handle in space.get("windows", []):
+            if wanted == app.casefold():
+                return "window " + handle
+    return target
+
+
+class OmniBackend:
+    local_planner = True
+    max_fps = 4.0
+    audio_rate = 16_000
+    prefers_crops = False
+
+    def __init__(
+        self,
+        model: str,
+        config,
+        *,
+        engine_cmd: list[str] | None = None,
+        grounder: LocalVLMGrounder | None = None,
+        chunk_ms: int | None = None,
+    ):
+        self.model = model
+        self.name = f"omni:{model}"
+        self.call_id: str = ""
+        self._active_call_id = ""
+        self._call = ""
+        self._seq = 0
+        self._reasoning = False
+        self._session = None
+        self._engine_cmd = engine_cmd
+        self.grounder = grounder
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task | None = None
+        self._events: asyncio.Queue[LiveEvent] = asyncio.Queue()
+        self._closed = False
+        if chunk_ms is None:
+            chunk_ms = int(os.environ.get("FREEFALL_OMNI_CHUNK_MS", "500"))
+        if chunk_ms <= 0:
+            raise ValueError("chunk_ms must be positive")
+        self._chunk_bytes = self.audio_rate * chunk_ms // 1000 * 2
+        self._audio = bytearray()
+        self._previous: dict[DisplayRect, Image.Image] = {}
+        self._hints: dict[str, str] = {}
+
+    def attach(self, session) -> None:
+        self._session = session
+
+    async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        cmd = self._engine_cmd
+        if not cmd:
+            binary = os.environ.get("FREEFALL_OMNI_BIN") or executable("freefall-omni")
+            if not binary:
+                raise FileNotFoundError("Set FREEFALL_OMNI_BIN or put freefall-omni on PATH")
+            cmd = [binary]
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        ready = asyncio.get_running_loop().create_future()
+        self._reader = asyncio.create_task(self._read(ready))
+        startup = None
+        try:
+            if self.grounder is None and os.environ.get("FREEFALL_DISABLE_GROUNDER") != "1":
+                self.grounder = LocalVLMGrounder()
+                startup = asyncio.create_task(self.grounder.start())
+            async with asyncio.timeout(120):
+                if startup is None:
+                    await ready
+                else:
+                    await asyncio.gather(ready, startup)
+        except BaseException:
+            if startup is not None:
+                startup.cancel()
+                await asyncio.gather(startup, return_exceptions=True)
+            await self.close()
+            raise
+
+    async def _read(self, ready: asyncio.Future) -> None:
+        assert self._proc and self._proc.stdout
+        try:
+            async for line in self._proc.stdout:
+                if self._closed:
+                    continue
+                msg = json.loads(line)
+                event = msg.pop("event")
+                if event == "ready":
+                    ready.set_result(None)
+                elif event in ("media_in", "ingest_done", "first_token"):
+                    stamp = msg.get("ts_ms")
+                    if not isinstance(stamp, (int, float)) or not 0 <= stamp <= time.monotonic_ns() / 1e6 + 1:
+                        msg.pop("ts_ms", None)
+                    emit_telemetry(event, **msg)
+                elif event == "error":
+                    if not ready.done():
+                        raise RuntimeError(msg["message"])
+                    self._events.put_nowait(LiveEvent("error", text=msg["message"]))
+                elif event == "reasoning":
+                    self._reasoning = True
+                    self._events.put_nowait(LiveEvent("agent_activity", active=True))
+                elif event == "action":
+                    self._action(msg)
+            raise RuntimeError("freefall-omni closed stdout")
+        except Exception as exc:
+            if self._closed:
+                return
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                self._events.put_nowait(LiveEvent("error", text=str(exc)))
+                await self.close()
+
+    async def events(self) -> AsyncIterator[LiveEvent]:
+        while True:
+            event = await self._events.get()
+            yield event
+            if event.kind == "closed":
+                return
+
+    def _write(self, op: str, **fields) -> asyncio.StreamWriter:
+        if not self._proc or not self._proc.stdin or self._proc.stdin.is_closing():
+            raise ConnectionError("freefall-omni is not connected")
+        msg = {"op": op, **fields}
+        if op != "close":
+            msg["ts_ms"] = time.monotonic_ns() / 1e6
+        self._proc.stdin.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
+        if op in ("audio", "frame", "text"):
+            labels = {"display": fields["display"]} if op == "frame" else {}
+            emit_telemetry("media_in", kind=op, **labels)
+        return self._proc.stdin
+
+    async def send_audio(self, pcm: bytes, rate: int) -> None:
+        self._audio.extend(resample_pcm16(pcm, rate, self.audio_rate))
+        while len(self._audio) >= self._chunk_bytes:
+            chunk = self._audio[: self._chunk_bytes]
+            del self._audio[: self._chunk_bytes]
+            await self._write("audio", pcm_b64=base64.b64encode(chunk).decode("ascii")).drain()
+
+    async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        changes = await asyncio.to_thread(_changed_displays, frame, self._previous)
+        for r, sample, (w, h), jpeg in changes:
+            # The engine has two slots. Keep physical hints for the grounder.
+            slot = "lower" if r.label in ("lower", "right") else "upper"
+            self._hints[slot] = "1" if r.label == "primary" else r.label
+            await self._write("frame", display=slot, jpeg_b64=jpeg, w=w, h=h).drain()
+            self._previous[r] = sample
+        return bool(changes)
+
+    async def send_text(self, text: str) -> None:
+        if text.strip() not in ("/mic on", "/mic off"):
+            await self._write("text", text=text).drain()
+
+    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        if call_id != self._active_call_id:
+            return
+        self._active_call_id = ""
+        status = "done" if result.get("ok") else "failed"
+        detail = result.get("error") or " ".join(result.get("done", []))
+        note = f"[{status}] {self._call or name} {detail}".strip()
+        await self._write("note", text=" ".join(note.split())[:240]).drain()
+
+    def _advance(self) -> None:
+        self._seq += 1
+        self.call_id = f"omni-{self._seq}"
+
+    def _cancel(self) -> None:
+        self._advance()
+        if self._active_call_id:
+            self._events.put_nowait(LiveEvent("tool_cancel", args={"ids": [self._active_call_id]}))
+            self._active_call_id = ""
+        self._reasoning = False
+        self._events.put_nowait(LiveEvent("interrupted"))
+
+    def interrupt(self) -> None:
+        self._cancel()
+        with suppress(ConnectionError):
+            self._write("cancel")
+
+    def _action(self, msg: dict) -> None:
+        op = msg["op"]
+        args = msg.get("args", [])
+        display = msg.get("display")
+        if (
+            display not in (None, "upper", "lower")
+            or not isinstance(args, list)
+            or not all(isinstance(a, str) for a in args)
+        ):
+            self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni arguments: {op}"))
+            return
+        display = self._hints.get(display, display)
+
+        def ref(desc: str) -> str:
+            return "@" + quote(f"[{display}] {desc}" if display else desc)
+
+        match op, args:
+            case "idle", _:
+                if self._reasoning:
+                    self._events.put_nowait(LiveEvent("agent_activity", active=False))
+                    self._reasoning = False
+                return
+            case "cancel", _:
+                self._cancel()
+                return
+            case "say", [text]:
+                self._events.put_nowait(LiveEvent("transcript_out", text=text))
+                self._events.put_nowait(LiveEvent("turn_complete"))
+                self._events.put_nowait(LiveEvent("agent_activity", active=False))
+                self._reasoning = False
+                return
+            case "click" | "move", [target]:
+                line = f"{op} {ref(target)}"
+            case "double_click", [target]:
+                line = f"double {ref(target)}"
+            case "right_click", [target]:
+                line = f"click {ref(target)} right"
+            case "drag", [src, dst]:
+                line = f"drag {ref(src)} {ref(dst)}"
+            case "scroll", [direction] if direction in ("down", "up"):
+                # Linux maps positive dy to wheel button 5 (down).
+                line = f"scroll {ref('center')} 0 {5 if direction == 'down' else -5}"
+            case "type", [text]:
+                line = f"type {quote(text)}"
+            case "press", [keys]:
+                line = f"press {keys}"
+            case "focus", [target] if target.strip():
+                state = self._session.state if self._session is not None else {}
+                line = f"open {quote(_focus(target, state))}"
+            case _:
+                self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni action: {op}"))
+                return
+        self._advance()
+        self._active_call_id = self.call_id
+        self._call = msg.get("call") or line
+        self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": [line]}))
+
+    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+        hint, desc = parse_display_hint(target)
+        if desc == "center":
+            r = select_display(hint, display_rects(frame))
+            if r is not None:
+                return r.x + r.w // 2, r.y + r.h // 2
+        if self.grounder is None:
+            return None
+        return await self.grounder.locate(target, frame)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        if proc and proc.returncode is None:
+            with suppress(ConnectionError):
+                self._write("close").close()
+            for stop in (proc.terminate, proc.kill):
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2)
+                    break
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        stop()
+            await proc.wait()
+        if self._reader and self._reader is not asyncio.current_task():
+            self._reader.cancel()
+            await asyncio.gather(self._reader, return_exceptions=True)
+        if self.grounder is not None:
+            await self.grounder.close()
+        self._events.put_nowait(LiveEvent("closed"))
+
+
+def create(model: str, config, silence_ms: int = 0, **kw) -> OmniBackend:
+    return OmniBackend(model, config, **kw)
