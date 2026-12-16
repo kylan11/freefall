@@ -259,6 +259,7 @@ def test_text_is_forwarded_verbatim_except_mic_controls(tmp_path, telemetry):
         (action("press", "ctrl+shift+f8"), "press ctrl+shift+f8"),
         (action("focus", "reader"), 'open "window 0x1"'),
         (action("focus", "Annual report"), 'open "window 0x1"'),
+        (action("focus", "kolourpaint"), 'open "window 0x3"'),
         (action("focus", "editor"), 'open "window 0x2"'),
         (action("focus", "workspace dev"), 'open "workspace Dev"'),
         (action("focus", "workspace 5"), 'open "workspace 5"'),
@@ -269,7 +270,10 @@ def test_actions_become_single_act_lines(tmp_path, event, line):
     async def run():
         async with running(tmp_path / "wire") as backend:
             state = {
-                "visible_windows": [{"app": "Reader", "title": "Annual report", "handle": "0x1"}],
+                "visible_windows": [
+                    {"app": "Reader", "title": "Annual report", "handle": "0x1"},
+                    {"app": "org.kde.kolourpaint", "title": "stripes.png — KolourPaint", "handle": "0x3"},
+                ],
                 "workspaces": [{"name": "Dev", "windows": [["Editor", "0x2"]]}],
             }
             backend.attach(SimpleNamespace(state=state))

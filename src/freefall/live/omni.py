@@ -47,13 +47,30 @@ def _focus(target: str, state: dict) -> str:
             if wanted == "workspace " + space["name"].casefold():
                 return "workspace " + space["name"]
         return "workspace " + target.strip().split(maxsplit=1)[1]
-    for window in state.get("visible_windows", []):
+    visible = state.get("visible_windows", [])
+    for window in visible:
         if any(wanted == window.get(key, "").casefold() for key in ("app", "class", "title")):
             return "window " + window["handle"]
     for space in spaces:
         for app, handle in space.get("windows", []):
             if wanted == app.casefold():
                 return "window " + handle
+    if len(wanted) >= 2:
+        vis_matches = [
+            window["handle"]
+            for window in visible
+            if any(wanted in window.get(key, "").casefold() for key in ("app", "class", "title"))
+        ]
+        if len(vis_matches) == 1:
+            return "window " + vis_matches[0]
+        ws_matches = [
+            handle
+            for space in spaces
+            for app, handle in space.get("windows", [])
+            if wanted in app.casefold()
+        ]
+        if len(ws_matches) == 1:
+            return "window " + ws_matches[0]
     return target
 
 
