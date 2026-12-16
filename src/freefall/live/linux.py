@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -82,6 +83,13 @@ async def run(args) -> int:
     if trace:
         _TELEMETRY_SINK = write_json_line
     hub = Hub(local_config(drive=args.drive, provider=args.provider))
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    if task is not None:
+        try:
+            loop.add_signal_handler(signal.SIGTERM, task.cancel)
+        except (ValueError, NotImplementedError):
+            pass
     try:
         with tempfile.TemporaryDirectory(prefix="freefall-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
             path = Path(folder) / "live.sock"
@@ -126,6 +134,11 @@ async def run(args) -> int:
                             p.kill()
                             await p.wait()
     finally:
+        if task is not None:
+            try:
+                loop.remove_signal_handler(signal.SIGTERM)
+            except (ValueError, NotImplementedError):
+                pass
         _TELEMETRY_SINK = None
 
 
@@ -138,7 +151,7 @@ def main() -> int:
     )
     parser.add_argument("--mic", action="store_true", help="listen continuously to the default PipeWire source")
     parser.add_argument("--mic-source", metavar="NODE", help="listen to a named PipeWire source or object serial")
-    parser.add_argument("--provider", metavar="SPEC", help="override local live provider (default: omni:MiniCPM-o-4_5)")
+    parser.add_argument("--provider", metavar="SPEC", help=f"override local live provider (default: {DEFAULT_LIVE})")
     parser.add_argument("--panel", action="store_true", help="show a silent Quickshell controller on the desktop")
     parser.add_argument("--json", action="store_true", help="emit one JSON event per line")
     args = parser.parse_args()

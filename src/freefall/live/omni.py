@@ -321,7 +321,7 @@ class OmniBackend:
         ):
             self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni arguments: {op}"))
             return
-        display = self._hints.get(display, display)
+        display = self._hints.get(display, display) if display is not None else None
 
         def ref(desc: str) -> str:
             return "@" + quote(f"[{display}] {desc}" if display else desc)
@@ -357,7 +357,7 @@ class OmniBackend:
             case "press", [keys]:
                 line = f"press {keys}"
             case "focus", [target] if target.strip():
-                state = self._session.state if self._session is not None else {}
+                state: dict = self._session.state if self._session is not None else {}
                 line = f"open {quote(_focus(target, state))}"
             case _:
                 self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni action: {op}"))
