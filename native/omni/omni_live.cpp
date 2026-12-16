@@ -274,10 +274,26 @@ void append_audio(vector<float> &live, const vector<float> &chunk, size_t limit 
     live.insert(live.end(), chunk.begin(), chunk.end());
 }
 
-bool audible(const vector<float> &pcm) {
+float pcm_rms(const vector<float> &pcm) {
+    if (pcm.empty()) return 0.0f;
     double energy = 0;
-    for (float sample : pcm) energy += sample * sample;
-    return std::sqrt(energy / pcm.size()) > 0.001;
+    for (float sample : pcm) energy += double(sample) * sample;
+    return float(std::sqrt(energy / pcm.size()));
+}
+
+bool audible(const vector<float> &pcm) { return pcm_rms(pcm) > 0.001f; }
+
+vector<float> normalize_speech(const vector<float> &pcm) {
+    // Gemma 4's mel frontend has no per-feature norm; bring quiet headset speech toward ~0.08 RMS.
+    const float rms = pcm_rms(pcm);
+    if (rms < 0.003f || rms >= 0.08f) return pcm;
+    float peak = 0.0f;
+    for (float s : pcm) peak = std::max(peak, std::abs(s));
+    const float gain = std::min({0.08f / rms, peak > 0.0f ? 0.95f / peak : 1.0f, 8.0f});
+    if (gain <= 1.05f) return pcm;
+    vector<float> out(pcm.size());
+    for (size_t i = 0; i < pcm.size(); ++i) out[i] = std::clamp(pcm[i] * gain, -0.98f, 0.98f);
+    return out;
 }
 
 mtmd::bitmap_ptr audio_bitmap(const vector<float> &pcm, int rate) {
@@ -457,6 +473,7 @@ class Engine {
     std::deque<string> history;
     vector<float> live_pcm;
     bool live_active = false;
+    bool listening = false;
     size_t silent_tail = 0;
     bool reasoning = false;
     bool in_flight = false;
@@ -612,6 +629,12 @@ class Engine {
         boundaries.push_back(pos);
     }
 
+    void set_listening(bool active) {
+        if (listening == active) return;
+        listening = active;
+        emit({{"event", "listening"}, {"active", active}});
+    }
+
     void ingested(const string &kind, llama_pos cursor) {
         llama_synchronize(ctx);
         emit({{"event", "ingest_done"}, {"kind", kind}, {"n", cursor}});
@@ -673,10 +696,13 @@ class Engine {
         mtmd::input_chunks_ptr audio;
         Tokens text, state_ids;
         if (!window_state.empty()) state_ids = tokenize(window_state + "\n");
+        const float raw_rms = (!typed && !continuation) ? pcm_rms(live_pcm) : 0.0f;
         if (typed)
             text = tokenize(item.text + "\n");
         else if (!continuation)
-            audio = prepare(audio_bitmap(live_pcm, mtmd_get_audio_sample_rate(mm)).get(), "");
+            audio = prepare(
+                audio_bitmap(live_active ? normalize_speech(live_pcm) : live_pcm, mtmd_get_audio_sample_rate(mm)).get(),
+                "");
         size_t count = state_ids.size() + (typed ? text.size() : continuation ? 0 : mtmd_helper_get_n_pos(audio.get()));
         reserve(count + model.size() + 48 + user.size());
         llama_pos cursor = pos;
@@ -704,9 +730,9 @@ class Engine {
             }
         }
         if (trace) {
-            std::fprintf(stderr, "[omni] op=%s pcm=%zums margin=%.2f complete=%d commit=%d raw=%s\n",
+            std::fprintf(stderr, "[omni] op=%s pcm=%zums rms=%.4f margin=%.2f complete=%d commit=%d raw=%s\n",
                          continuation ? "cont" : (typed ? "text" : "audio"), live_pcm.size() * 1000 / input_rate,
-                         result.margin, int(result.complete), int(commit), result.raw.c_str());
+                         raw_rms, result.margin, int(result.complete), int(commit), result.raw.c_str());
             std::fflush(stderr);
         }
         if (commit) {
@@ -719,7 +745,13 @@ class Engine {
         if (commit) {
             feed(0, pos, user);
             in_flight = action["op"] != "cancel" && action["op"] != "say";
-            if (in_flight) feed(0, pos, tokenize("[running]\n"));
+            if (in_flight) {
+                feed(0, pos, tokenize("[running]\n"));
+                if (!reasoning) {
+                    emit({{"event", "reasoning"}});
+                    reasoning = true;
+                }
+            }
             if (action["op"] == "cancel" || action["op"] == "say")
                 chain_steps = 0;
             else
@@ -728,21 +760,23 @@ class Engine {
             tail_slots.clear();
             live_pcm.clear();
             live_active = false;
+            set_listening(false);
             silent_tail = 0;
             remember((in_flight ? "[dispatched] " : "[model] ") + result.raw);
             emit({{"event", "first_token"}, {"token", result.first}, {"margin", result.margin}, {"ts_ms", result.first_ts}});
         } else {
             if (continuation) chain_steps = 0;
             if (!typed && !continuation && live_active && silent_tail >= silence_reset && result.complete &&
-                result.raw == "idle()" && !confirmation.has_pending()) {
+                (result.raw == "idle()" || !(result.margin > confirmation.cutoff)) && !confirmation.has_pending()) {
                 if (live_pcm.size() > pre_roll_limit)
                     live_pcm.erase(live_pcm.begin(), live_pcm.end() - pre_roll_limit);
                 live_active = false;
+                set_listening(false);
                 silent_tail = 0;
             }
             if (!reasoning || !result.complete || result.raw != "idle()" || inbox.interrupted(item)) return;
         }
-        reasoning = false;
+        if (!in_flight) reasoning = false;
         action["margin"] = result.margin;
         emit(std::move(action));
     }
@@ -783,6 +817,7 @@ public:
                 chain_steps = 0;
                 live_pcm.clear();
                 live_active = false;
+                set_listening(false);
                 silent_tail = 0;
                 confirmation.reset();
                 note = "[cancelled]";
@@ -793,6 +828,7 @@ public:
             media_base = pos;
             tail_slots.clear();
             in_flight = false;
+            reasoning = false;
             remember(note);
             ingested(op, pos);
             if (op == "note" && !inbox.interrupted(item) && chain_steps > 0 && chain_steps < 8) {
@@ -810,6 +846,7 @@ public:
                     if (!media.audio.empty()) {
                         if (media.activity) {
                             live_active = true;
+                            set_listening(true);
                             silent_tail = 0;
                             append_audio(live_pcm, media.audio);
                         } else if (live_active) {
@@ -831,7 +868,7 @@ public:
         bool has_audio = false;
         // Drain once more after image prefill, without starving audio during constant screen changes.
         for (int pass = 0; pass < 2; ++pass) {
-            if ((typed || item.activity) && !inbox.interrupted(item)) {
+            if (typed && !inbox.interrupted(item) && !reasoning) {
                 emit({{"event", "reasoning"}});
                 reasoning = true;
             }
@@ -847,6 +884,7 @@ public:
             if (!item.audio.empty()) {
                 if (item.activity) {
                     live_active = true;
+                    set_listening(true);
                     silent_tail = 0;
                     append_audio(live_pcm, item.audio);
                 } else if (live_active) {
@@ -938,6 +976,10 @@ void self_test(const string &path) {
     vector<float> live(audio_limit, 0);
     append_audio(live, pcm);
     require(live.size() == 160000 && std::equal(pcm.begin(), pcm.end(), live.end() - pcm.size()), "audio cap");
+    vector<float> quiet(160, 0.01f), noise(160, 0.0015f), loud(160, 0.12f);
+    require(std::abs(pcm_rms(normalize_speech(quiet)) - 0.08f) < 0.002f &&
+                normalize_speech(noise) == noise && normalize_speech(loud) == loud,
+            "speech normalization");
     std::puts("PASS base64, PCM16LE, streaming resampler and 10 s audio cap");
 
     Inbox q;
@@ -1030,7 +1072,13 @@ void run(const string &path) {
 int main(int argc, char **argv) try {
     wire = fdopen(dup(STDOUT_FILENO), "w");
     require(wire && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "cannot isolate event stream");
-    auto log = [](ggml_log_level, const char *text, void *) { std::fputs(text, stderr); };
+    static bool verbose = std::getenv("FREEFALL_OMNI_VERBOSE") != nullptr &&
+                          string_view(std::getenv("FREEFALL_OMNI_VERBOSE")) == "1";
+    auto log = [](ggml_log_level level, const char *text, void *) {
+        static ggml_log_level last = GGML_LOG_LEVEL_NONE;
+        if (level != GGML_LOG_LEVEL_CONT) last = level;
+        if (verbose || last == GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
+    };
     llama_log_set(log, nullptr);
     mtmd_helper_log_set(log, nullptr);
     auto path = model_file("FREEFALL_OMNI_MODEL", "gemma-4-E4B-it-Q4_K_M.gguf");

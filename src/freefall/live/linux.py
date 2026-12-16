@@ -72,7 +72,8 @@ async def run(args) -> int:
     elif args.mic:
         flags.append("--mic")
 
-    trace = args.json and os.environ.get("FREEFALL_LIVE_PANEL") != "1"
+    panel_worker = args.json and os.environ.get("FREEFALL_LIVE_PANEL") == "1"
+    trace = args.json and not panel_worker
     if trace:
         flags.append("--json")
 
@@ -82,6 +83,13 @@ async def run(args) -> int:
 
     if trace:
         _TELEMETRY_SINK = write_json_line
+    elif panel_worker:
+
+        def write_panel_event(payload: dict) -> None:
+            if payload.get("event") == "omni_action":
+                write_json_line(payload)
+
+        _TELEMETRY_SINK = write_panel_event
     hub = Hub(local_config(drive=args.drive, provider=args.provider))
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -153,12 +161,24 @@ def main() -> int:
     parser.add_argument("--mic-source", metavar="NODE", help="listen to a named PipeWire source or object serial")
     parser.add_argument("--provider", metavar="SPEC", help=f"override local live provider (default: {DEFAULT_LIVE})")
     parser.add_argument("--panel", action="store_true", help="show a silent Quickshell controller on the desktop")
+    parser.add_argument(
+        "--cli", action="store_true", help="run in the terminal instead of opening the Quickshell panel"
+    )
     parser.add_argument("--json", action="store_true", help="emit one JSON event per line")
     args = parser.parse_args()
     try:
-        if args.panel:
-            if args.json:
-                parser.error("--panel and --json are mutually exclusive")
+        if args.panel and args.cli:
+            parser.error("--panel and --cli are mutually exclusive")
+        if args.panel and args.json:
+            parser.error("--panel and --json are mutually exclusive")
+        use_panel = args.panel or (
+            not args.cli
+            and not args.json
+            and sys.stdin.isatty()
+            and bool(os.environ.get("WAYLAND_DISPLAY"))
+            and shutil.which("qs") is not None
+        )
+        if use_panel:
             shell = shutil.which("qs")
             if not shell:
                 raise RuntimeError("The Live panel needs Quickshell (qs).")

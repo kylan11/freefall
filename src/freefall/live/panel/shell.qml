@@ -22,6 +22,7 @@ ShellRoot {
     property string lastError: ""
     property string reply: ""
     property string lastRequest: ""
+    property string lastAction: ""
     readonly property color ink: "#eef4ff"
     readonly property color muted: "#a6afbf"
     readonly property color accent: "#68e4ca"
@@ -47,7 +48,13 @@ ShellRoot {
     }
 
     function receive(line: string): void {
-        const data = JSON.parse(line);
+        if (!line.trim()) return;
+        let data;
+        try {
+            data = JSON.parse(line);
+        } catch (e) {
+            return;
+        }
         switch (data.event) {
         case "live":
             root.drive = data.mode === "drive";
@@ -62,9 +69,23 @@ ShellRoot {
             if (data.data.who === "agent") {
                 root.busy = data.data.active;
                 if (data.data.interrupted || root.busy) root.reply = "";
+                if (data.data.interrupted) {
+                    root.lastAction = "";
+                    clearAction.stop();
+                }
             } else {
                 root.listening = data.data.active;
-                if (root.listening) root.reply = "";
+                if (root.listening) {
+                    root.reply = "";
+                    root.lastAction = "";
+                    clearAction.stop();
+                }
+            }
+            break;
+        case "omni_action":
+            if (data.call) {
+                root.lastAction = data.call;
+                clearAction.restart();
             }
             break;
         case "user":
@@ -77,9 +98,16 @@ ShellRoot {
         case "action":
             if (!data.result.ok) root.reply = data.result.error || "Action failed";
             else if (!root.drive) root.reply = "Preview · " + data.result.observed.planned.join(", ");
+            else if (root.lastAction) clearAction.restart();
         }
         if (!root.busy && root.reply && root.reply.length < 85 && !root.reply.startsWith("Dictating")) hide.restart();
         else hide.stop();
+    }
+
+    Timer {
+        id: clearAction
+        interval: 4000
+        onTriggered: root.lastAction = ""
     }
 
     Timer {
@@ -279,11 +307,11 @@ ShellRoot {
                             }
                             Text {
                                 width: parent.width
-                                text: root.busy && root.lastRequest ? root.lastRequest : root.ready ? (root.drive ? "Drive" : "Preview") + "  ·  " + (root.microphone ? "Mic on" : "Click to type") : "Local Omni"
+                                text: root.lastAction ? root.lastAction : root.busy && root.lastRequest ? root.lastRequest : root.ready ? (root.drive ? "Drive" : "Preview") + "  ·  " + (root.microphone ? "Mic on" : "Click to type") : "Local Omni"
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
                                 font.pixelSize: 12
-                                color: root.muted
+                                color: root.lastAction ? root.accent : root.muted
                             }
                         }
                         MouseArea {

@@ -580,3 +580,27 @@ def test_monitor_press_focuses_unfocused_window_and_typed_target_clicks_first(tm
             "ts_ms": states[0]["ts_ms"],
         }
     ]
+
+
+def test_listening_emits_user_activity_and_tool_result_clears_agent_activity(tmp_path):
+    path = tmp_path / "wire"
+
+    async def run():
+        async with running(path) as backend:
+            events = backend.events()
+            await output(
+                backend,
+                {"event": "listening", "active": True},
+                {"event": "listening", "active": False},
+                {"event": "reasoning"},
+                action("press", "space"),
+            )
+            assert await anext(events) == LiveEvent("activity", active=True)
+            assert await anext(events) == LiveEvent("activity", active=False)
+            assert await anext(events) == LiveEvent("agent_activity", active=True)
+            call = await anext(events)
+            assert call.kind == "tool_call"
+            await backend.send_tool_result(call.call_id, "act", {"ok": True, "done": ["pressed space"]})
+            assert await anext(events) == LiveEvent("agent_activity", active=False)
+
+    asyncio.run(run())

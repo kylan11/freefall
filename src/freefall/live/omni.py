@@ -187,6 +187,8 @@ class OmniBackend:
                     if not ready.done():
                         raise RuntimeError(msg["message"])
                     self._events.put_nowait(LiveEvent("error", text=msg["message"]))
+                elif event == "listening":
+                    self._events.put_nowait(LiveEvent("activity", active=bool(msg.get("active"))))
                 elif event == "reasoning":
                     self._reasoning = True
                     self._events.put_nowait(LiveEvent("agent_activity", active=True))
@@ -350,6 +352,9 @@ class OmniBackend:
             if call_id in self._cancelled:
                 return
         await self._sync_window_state()
+        if not self._in_flight and self._reasoning:
+            self._reasoning = False
+            self._events.put_nowait(LiveEvent("agent_activity", active=False))
         status = "done" if result.get("ok") else "failed"
         detail = result.get("error") or " ".join(result.get("done", []))
         note = f"[{status}] {call_text or name} {detail}".strip()
