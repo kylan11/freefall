@@ -9,13 +9,28 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Callable
 
 from websockets.asyncio.server import unix_serve
 
 from ..config import Config
 from ..server import Hub
 from . import DEFAULT_LIVE
+
+TelemetrySink = Callable[[dict], None]
+_TELEMETRY_SINK: TelemetrySink | None = None
+
+
+def emit_telemetry(event: str, **fields) -> None:
+    """Emit a monotonic-timestamped JSON telemetry record when FREEFALL_LIVE_TIMINGS=1."""
+    sink = _TELEMETRY_SINK
+    if sink is None:
+        return
+    now_ms = time.monotonic_ns() / 1_000_000.0
+    payload = {"event": event, "ts_ms": now_ms, **fields}
+    sink(payload)
 
 
 def executable(name: str) -> str | None:
@@ -42,6 +57,7 @@ def local_config(drive: bool = False, provider: str | None = None) -> Config:
 
 
 async def run(args) -> int:
+    global _TELEMETRY_SINK
     client = executable("freefall-linux")
     if not client:
         raise RuntimeError("build freefall-linux with the hyprland feature and put it on PATH")
@@ -54,49 +70,61 @@ async def run(args) -> int:
         flags.append("--mic-source=" + args.mic_source)
     elif args.mic:
         flags.append("--mic")
+
+    trace = args.json and os.environ.get("FREEFALL_LIVE_TIMINGS") == "1"
+
+    def write_json_line(payload: dict) -> None:
+        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+
+    if trace:
+        _TELEMETRY_SINK = write_json_line
     hub = Hub(local_config(drive=args.drive, provider=args.provider))
-    with tempfile.TemporaryDirectory(prefix="freefall-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
-        path = Path(folder) / "live.sock"
-        async with unix_serve(hub.websocket, path=path, compression=None, max_size=16_000_000, origins=[None]):
-            p = await asyncio.create_subprocess_exec(
-                client, "--live-socket", path, *flags, stdout=asyncio.subprocess.PIPE
-            )
-            try:
-                assert p.stdout
-                async for raw in p.stdout:
-                    event = json.loads(raw)
-                    if args.json:
-                        print(raw.decode().rstrip(), flush=True)
-                    elif event["event"] == "live":
-                        print(
-                            f"Live · {event['mode']} · {len(event['displays'])} displays · microphone {'on' if event['mic'] else 'off'}",
-                            flush=True,
-                        )
-                        print(
-                            "Type a request or use /mic on, /mic off, /stop or /quit. Move to a display's top-left corner to stop Drive.",
-                            flush=True,
-                        )
-                    elif event["event"] == "mic":
-                        print("Microphone on" if event["active"] else "Microphone off", flush=True)
-                    elif event["event"] in {"agent", "user"}:
-                        print("You" if event["event"] == "user" else "Freefall", event["text"], flush=True)
-                    elif event["event"] == "action":
-                        result = event["result"]
-                        observed = result.get("observed") or {}
-                        if observed.get("via") == "dry-run":
-                            print("Preview ·", ", ".join(observed.get("planned", [])), flush=True)
-                        else:
-                            print("✓" if result["ok"] else result.get("error", "command failed"), flush=True)
-                return await p.wait()
-            finally:
-                if p.returncode is None:
-                    p.terminate()
-                    try:
-                        async with asyncio.timeout(3):
+    try:
+        with tempfile.TemporaryDirectory(prefix="freefall-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
+            path = Path(folder) / "live.sock"
+            async with unix_serve(hub.websocket, path=path, compression=None, max_size=16_000_000, origins=[None]):
+                p = await asyncio.create_subprocess_exec(
+                    client, "--live-socket", path, *flags, stdout=asyncio.subprocess.PIPE
+                )
+                try:
+                    assert p.stdout
+                    async for raw in p.stdout:
+                        event = json.loads(raw)
+                        if args.json:
+                            print(raw.decode().rstrip(), flush=True)
+                        elif event["event"] == "live":
+                            print(
+                                f"Live · {event['mode']} · {len(event['displays'])} displays · microphone {'on' if event['mic'] else 'off'}",
+                                flush=True,
+                            )
+                            print(
+                                "Type a request or use /mic on, /mic off, /stop or /quit. Move to a display's top-left corner to stop Drive.",
+                                flush=True,
+                            )
+                        elif event["event"] == "mic":
+                            print("Microphone on" if event["active"] else "Microphone off", flush=True)
+                        elif event["event"] in {"agent", "user"}:
+                            print("You" if event["event"] == "user" else "Freefall", event["text"], flush=True)
+                        elif event["event"] == "action":
+                            result = event["result"]
+                            observed = result.get("observed") or {}
+                            if observed.get("via") == "dry-run":
+                                print("Preview ·", ", ".join(observed.get("planned", [])), flush=True)
+                            else:
+                                print("✓" if result["ok"] else result.get("error", "command failed"), flush=True)
+                    return await p.wait()
+                finally:
+                    if p.returncode is None:
+                        p.terminate()
+                        try:
+                            async with asyncio.timeout(3):
+                                await p.wait()
+                        except TimeoutError:
+                            p.kill()
                             await p.wait()
-                    except TimeoutError:
-                        p.kill()
-                        await p.wait()
+    finally:
+        _TELEMETRY_SINK = None
 
 
 def main() -> int:
