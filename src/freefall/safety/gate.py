@@ -4,7 +4,7 @@ Order of checks:
 1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`,
    a typed Freefall agent with its checks off). Typing a Freefall command
    that starts an agent asks.
-2. Always-confirm rules (key combos that delete files, quit an app or close
+2. Always-confirm rules (targeted window close, key combos that delete files, quit an app or close
    a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
    a message).
 3. Decider `risk` score for mutating commands, with a timeout; the offline
@@ -39,7 +39,7 @@ the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
+`confirm` into `allow`, except targeted close and quit and close shortcuts (CLOSE_COMBOS),
 which still ask; deny rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
@@ -574,7 +574,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open", "close"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -864,6 +864,8 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb == "close":
+            return Verdict("confirm", f"{CLOSE_REASON}: {cmd.args['text']}")
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
@@ -1158,6 +1160,8 @@ class SafetyGate:
         app or closes a window or tab, else None. Checked on its own, not
         through rule_check: an earlier rule (a delete combo, multiline text)
         names the line first, and cmd+delete+q still quits."""
+        if cmd.verb == "close":
+            return f"{CLOSE_REASON}: {cmd.args['text']}"
         keys = self.keys_down(cmd)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             if any(c <= keys for c in self.close_combos):

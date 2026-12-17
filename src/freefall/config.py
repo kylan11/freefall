@@ -255,7 +255,7 @@ class Config:
     stt_early: str = "auto"
 
     # live mode (README: Live mode)
-    live_provider: str = "omni:gemma-4-E4B"
+    live_provider: str = "omni:qwen3-omni-30b-a3b"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 

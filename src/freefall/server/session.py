@@ -687,6 +687,8 @@ class Session:
                 if self.live is not None and getattr(self.live.backend, "local_planner", False):
                     if d.get("replay") or d.get("routine_only"):
                         raise ValueError("routine replay is not available during local Live")
+                    if d["text"].strip() in ("/mic on", "/mic off"):
+                        self.live.clear_audio()
                     await self.live.backend.send_text(d["text"])
                     return
                 self.request_pointer = _point(d.get("pointer"))
@@ -711,7 +713,7 @@ class Session:
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
                 self.state.pop("ax_focus", None)
-                self.state.pop("visible_windows", None)
+                previous_windows = self.state.pop("visible_windows", None)
                 self.state.pop("workspaces", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
@@ -721,6 +723,10 @@ class Session:
                     if not self.consent and self.mode == "drive":
                         await self.stop()
                         self.mode = "dry-run"
+                if self.live is not None and previous_windows != d.get("visible_windows"):
+                    sync = getattr(self.live.backend, "sync_window_state", None)
+                    if sync is not None:
+                        await sync()
             case "computer.command.results":
                 for r in d["results"]:
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
@@ -1456,6 +1462,9 @@ class Session:
             self.drop_audio()
             self.audio_overflow = False
             if self.live is not None:
+                clear_audio = getattr(self.live, "clear_audio", None)
+                if clear_audio is not None:
+                    clear_audio()
                 if getattr(self.live.backend, "local_planner", False):
                     self.live.backend.interrupt()
                 # Live act/draw/delegate tools, not the one calling stop (the

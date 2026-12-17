@@ -68,13 +68,16 @@ pub struct Client<T: Transport> {
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
+    incoming: Option<Incoming>,
     /// When the `wait` at the front of the queue is over.
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    live: bool,
     live_busy: bool,
     live_waiting_for_pause: bool,
+    confirmation: Option<ConfirmRequest>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -105,11 +108,14 @@ impl<T: Transport> Client<T> {
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
+            incoming: None,
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            live: false,
             live_busy: false,
             live_waiting_for_pause: false,
+            confirmation: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -125,6 +131,25 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn confirmation(&self) -> Option<&ConfirmRequest> {
+        self.confirmation.as_ref()
+    }
+
+    pub fn answer_confirmation(&mut self, id: &str, approved: bool) -> Result<bool, String> {
+        if self.confirmation.as_ref().is_none_or(|r| r.confirm_id != id) {
+            return Ok(false);
+        }
+        self.confirmation = None;
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.into(),
+                approved,
+            },
+        )?;
+        Ok(true)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -189,6 +214,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn start_live(&mut self) -> Result<(), String> {
+        self.live = true;
         self.send(ev::LIVE_START, &json!({ "speak": false }))
     }
 
@@ -212,6 +238,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn stop_live(&mut self) -> Result<(), String> {
+        self.live = false;
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
@@ -320,8 +347,16 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let timeout = match self.wake {
+            Some(t) => timeout.min(left(t)),
+            None if !self.queue.is_empty() => Duration::ZERO,
+            None => timeout,
+        };
+        let incoming = match self.incoming.take() {
+            Some(message) => Some(message),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -337,6 +372,9 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                if matches!(l.label.as_str(), "Working" | "Paused" | "Listening") {
+                    self.confirmation = None;
+                }
                 if l.label == "Paused" {
                     self.live_waiting_for_pause = false;
                 }
@@ -356,7 +394,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let ready = !self.stopped && !self.live_waiting_for_pause && self.confirmation.is_none();
+                if self.cfg.confirm == ConfirmPolicy::Interactive && ready {
+                    self.confirmation = Some(r.clone());
+                    return Ok(());
+                }
+                let approved = self.cfg.confirm == ConfirmPolicy::Approve && ready;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -389,7 +432,15 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::LiveActivity(a) if a.who == brain::Speaker::Agent => self.live_busy = a.active,
+            BrainEvent::LiveActivity(a) if a.who == brain::Speaker::Agent => {
+                self.live_busy = a.active;
+                if a.interrupted == Some(true) {
+                    self.confirmation = None;
+                    self.release_input();
+                    self.reject_queue("bad_command: interrupted by the user");
+                    self.send_results()?;
+                }
+            }
             BrainEvent::TaskUpdated(_)
             | BrainEvent::LiveState(_)
             | BrainEvent::LiveActivity(_)
@@ -402,25 +453,42 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
-        while let Some(c) = self.queue.front().cloned() {
+        while !self.queue.is_empty() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
-                && !self.stopped
-                && !self.live_waiting_for_pause
-            {
+            if self.stopped || self.live_waiting_for_pause {
+                self.reject_queue("bad_command: stopped by the user");
+                break;
+            }
+            // Return control to pump so an already queued pause takes precedence.
+            self.incoming = self.t.recv(Duration::ZERO)?;
+            if self.incoming.is_some() {
+                break;
+            }
+            let c = self.queue.front().unwrap();
+            if let Ok(Line::Wait { ms }) = lines::parse(&c.line) {
                 let now = Instant::now();
                 if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
                     break;
                 }
                 self.wake = None;
             }
+            let c = self.queue.pop_front().unwrap();
             let result = self.execute(&c);
+            let failed = !result.ok && self.cfg.mode == Mode::Drive;
             self.finished.push(result);
-            self.queue.pop_front();
+            if failed {
+                self.release_input();
+                self.reject_queue("bad_command: previous command failed");
+                break;
+            }
+            if self.live {
+                // Give local controls (including /stop) a turn between commands.
+                break;
+            }
         }
         self.send_results()
     }
@@ -459,9 +527,6 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        if self.stopped || self.live_waiting_for_pause {
-            return Err("bad_command: stopped by the user".into());
-        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -481,6 +546,19 @@ impl<T: Transport> Client<T> {
         }
         if let Line::Open { target } = &line {
             return self.open(target);
+        }
+        if let Line::Close { handle } = &line {
+            if target.is_some() {
+                return Err("off_target_app".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": [format!("close window {handle}")] }));
+            }
+            if self.cfg.mode != Mode::Drive {
+                return Err("bad_command: window close requires full-desktop Drive".into());
+            }
+            self.b.input.close_window(handle)?;
+            return Ok(json!({ "via": "desktop", "closed_window": handle }));
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -664,7 +742,11 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (self.live_busy || !self.queue.is_empty() || !self.b.input.held().is_empty());
+        // Moving to the confirmation controls is expected while no input is in flight.
+        let busy = interrupts
+            && ((self.live_busy && self.confirmation.is_none())
+                || !self.queue.is_empty()
+                || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -674,7 +756,7 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
-        if self.live_busy {
+        if self.live || self.live_busy {
             self.live_waiting_for_pause = true;
         }
         self.nack(scope)?;
@@ -686,9 +768,7 @@ impl<T: Transport> Client<T> {
         self.nack(NackScope::UserInput)
     }
 
-    fn nack(&mut self, scope: NackScope) -> Result<(), String> {
-        self.live_busy = false;
-        let released = self.release_input();
+    fn reject_queue(&mut self, reason: &str) -> Vec<String> {
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
@@ -696,9 +776,17 @@ impl<T: Transport> Client<T> {
             cmd_id: id.clone(),
             ok: false,
             at,
-            error: Some("bad_command: interrupted by the user".into()),
+            error: Some(reason.into()),
             observed: None,
         }));
+        cmd_ids
+    }
+
+    fn nack(&mut self, scope: NackScope) -> Result<(), String> {
+        self.confirmation = None;
+        self.live_busy = false;
+        let released = self.release_input();
+        let cmd_ids = self.reject_queue("bad_command: interrupted by the user");
         let nack = InputNack {
             scope,
             cmd_ids,

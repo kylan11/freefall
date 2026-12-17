@@ -100,7 +100,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "close", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held

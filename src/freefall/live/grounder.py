@@ -36,24 +36,9 @@ GROUNDER_GBNF = (
 )
 
 SYSTEM_PROMPT = (
-    "# Tools\n\n"
-    "You may call one or more functions to assist with the user query.\n\n"
-    "You are provided with function signatures within <tools></tools> XML tags:\n"
-    "<tools>\n"
-    '{"type": "function", "function": {"name": "computer_use", "description": '
-    '"Use a mouse to interact with a computer.\n'
-    "* The screen's resolution is 1000x1000.\n"
-    "* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. "
-    "Don't click boxes on their edges unless asked.\n"
-    "* you can only use the left_click action to interact with the computer. "
-    'if you cannot find the element, you should terminate the task and report the failure.", '
-    '"parameters": {"properties": {"action": {"enum": ["left_click", "terminate"], "type": "string"}, '
-    '"coordinate": {"type": "array"}}, "required": ["action"], "type": "object"}}}\n'
-    "</tools>\n\n"
-    "Additionally, if you think the task is infeasible (e.g., the element is not visible on screen), "
-    'return {"action":"terminate","status":"failure"}.\n'
-    "For this interface return ONLY the compact JSON object matching either "
-    '{"action":"left_click","coordinate":[x,y]} or {"action":"terminate","status":"failure"}.'
+    "Locate the requested element in this screenshot. Use its center, with x and y each scaled to 0..1000. "
+    'Return only {"action":"left_click","coordinate":[x,y]}. '
+    'If absent or uncertain, return {"action":"terminate","status":"failure"}.'
 )
 
 _DISPLAY_TAG = re.compile(r"^\s*\[(upper|lower|top|bottom|left|right|display\s*\d+|\d+)\]\s*", re.I)
@@ -89,13 +74,15 @@ def display_rects(frame: Frame, displays: list[dict] | None = None) -> list[Disp
         fy = max(0, int(round(oy - origin_y)))
         fw = min(w, frame.width - fx)
         fh = min(h, frame.height - fy)
-        if len(ys) == 2:
+        if len(displays) == 1:
+            label = "primary"
+        elif len(ys) == 2:
             label = "upper" if oy == ys[0] else "lower"
         elif len(xs) == 2:
             label = "left" if ox == xs[0] else "right"
         else:
             label = f"display{idx}"
-        out.append(DisplayRect(idx, str(d.get("name") or f"display-{idx}"), label, fx, fy, fw, fh))
+        out.append(DisplayRect(int(d.get("id", idx)), str(d.get("name") or f"display-{idx}"), label, fx, fy, fw, fh))
     return out
 
 
@@ -104,7 +91,7 @@ def parse_display_hint(target: str) -> tuple[str | None, str]:
     m = _DISPLAY_TAG.match(target)
     if not m:
         return None, target.strip()
-    tag = m.group(1).strip().lower()
+    tag = "".join(m.group(1).lower().split())
     if tag == "top":
         tag = "upper"
     elif tag == "bottom":
@@ -168,21 +155,27 @@ def _encode_jpeg(img: Image.Image, quality: int = 90) -> bytes:
 
 
 def default_grounder_paths() -> tuple[Path, Path]:
-    """Locate the cached GUI-Owl 1.5 GGUF + mmproj pair (preferring 4B Q4_K_M; overridable via env)."""
+    """Prefer the co-resident GUI-Owl 1.5 2B Q4_K_M and Q8_0 projector pair."""
     env_m = os.environ.get("FREEFALL_GROUNDER_MODEL")
     env_p = os.environ.get("FREEFALL_GROUNDER_MMPROJ")
     if env_m and env_p:
         return Path(env_m), Path(env_p)
-    base = Path.home() / ".cache/freefall-minicpm/grounding"
-    for sub in ("gui-owl-4b", "gui-owl-8b", "gui-owl"):
-        owl_root = base / sub
+    cache = Path.home() / ".cache"
+    base = cache / "freefall-minicpm/grounding"
+    for owl_root in (
+        cache / "freefall-phase2-models/gui-owl-2b",
+        base / "gui-owl-2b",
+        base / "gui-owl-4b",
+        base / "gui-owl-8b",
+        base / "gui-owl",
+    ):
         if owl_root.is_dir():
-            for model in sorted(owl_root.rglob("GUI-Owl-*.gguf")):
+            for model in sorted(owl_root.rglob("GUI-Owl-*.gguf"), key=lambda p: ("Q4_K_M" not in p.name, p)):
                 if "mmproj" in model.name:
                     continue
-                mmproj = next((p for p in model.parent.glob("*mmproj*.gguf")), None)
+                mmproj = min(model.parent.glob("*mmproj*.gguf"), key=lambda p: ("Q8_0" not in p.name, p), default=None)
                 if mmproj is not None:
-                    return model, mmproj
+                    return Path(env_m or model), Path(env_p or mmproj)
     # Fallback to cached Qwen3-VL-2B-Instruct if GUI-Owl is absent.
     qwen_root = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3-VL-2B-Instruct-GGUF/snapshots"
     if qwen_root.is_dir():
@@ -191,7 +184,7 @@ def default_grounder_paths() -> tuple[Path, Path]:
                 continue
             mmproj = next((p for p in model.parent.glob("mmproj-*.gguf")), None)
             if mmproj is not None:
-                return model, mmproj
+                return Path(env_m or model), Path(env_p or mmproj)
     raise FileNotFoundError(
         "No local VLM grounder weights found. Set FREEFALL_GROUNDER_MODEL and FREEFALL_GROUNDER_MMPROJ."
     )
@@ -219,7 +212,7 @@ class LocalVLMGrounder:
         mmproj: Path | None = None,
         *,
         server_bin: str | None = None,
-        image_max_tokens: int = 768,
+        image_max_tokens: int = 512,
         image_min_tokens: int = 256,
         refine_ultrawide: bool = True,
         crop_size: tuple[int, int] = (800, 480),
@@ -237,8 +230,7 @@ class LocalVLMGrounder:
         self._proc: asyncio.subprocess.Process | None = None
         self._client: httpx.AsyncClient | None = None
         self._lock = asyncio.Lock()
-        self._cached_rgb: tuple[int, Image.Image] | None = None
-        self._cached_view: tuple[tuple[int, int, int, int, int], bytes] | None = None
+        self._cached_view: tuple[bytes, tuple[int, int, int, int], Image.Image, bytes] | None = None
         self.last_timing: dict[str, Any] = {}
 
     async def start(self) -> None:
@@ -264,9 +256,13 @@ class LocalVLMGrounder:
             "-fa",
             "on",
             "-c",
-            "4096",
+            "2048",
             "-np",
             "1",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
             "-t",
             "4",
             "--image-min-tokens",
@@ -287,7 +283,10 @@ class LocalVLMGrounder:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        transport = httpx.AsyncHTTPTransport(uds=str(self._sock))
+        transport = httpx.AsyncHTTPTransport(
+            uds=str(self._sock),
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=60),
+        )
         self._client = httpx.AsyncClient(transport=transport, base_url="http://local", timeout=15.0)
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
@@ -323,6 +322,7 @@ class LocalVLMGrounder:
             self._tmpdir.cleanup()
             self._tmpdir = None
         self._sock = None
+        self._cached_view = None
 
     async def _query(self, jpeg: bytes, prompt: str) -> tuple[tuple[int, int] | None, float, str]:
         assert self._client is not None
@@ -350,93 +350,64 @@ class LocalVLMGrounder:
         raw = resp.json()["choices"][0]["message"]["content"]
         return parse_grounder_json(raw), ms, raw
 
+    def _view(self, frame: Frame, bounds: tuple[int, int, int, int]) -> tuple[Image.Image | None, bytes]:
+        x, y, w, h = bounds
+        refine = self.refine_ultrawide and w > 2000
+        if not refine and bounds == (0, 0, frame.width, frame.height):
+            return None, frame.jpeg
+        cached = self._cached_view
+        if cached is None or cached[0] is not frame.jpeg:
+            rgb = Image.open(BytesIO(frame.jpeg))
+            rgb.load()
+        elif cached[1] == bounds:
+            return cached[2], cached[3]
+        else:
+            rgb = cached[2]
+        box = (x, y, x + w, y + h)
+        view = rgb.resize((w // 2, max(1, h // 2)), Image.Resampling.BOX, box=box) if refine else rgb.crop(box)
+        jpeg = _encode_jpeg(view, quality=88)
+        return rgb, jpeg
+
     async def locate(self, target: str, frame: Frame, *, displays: list[dict] | None = None) -> tuple[int, int] | None:
-        """Locate `target` inside the already-captured live `frame`. Returns composite frame (x, y) or None."""
-        if self._client is None:
-            await self.start()
+        """A display hint constrains both passes, including failure and refinement."""
         t_start = time.perf_counter()
         hint, desc = parse_display_hint(target)
-        rects = display_rects(frame, displays=displays)
-        chosen = select_display(hint, rects)
-        if self._cached_rgb is not None and self._cached_rgb[0] == frame.seq and frame.seq > 0:
-            rgb = self._cached_rgb[1]
-        else:
-            with Image.open(BytesIO(frame.jpeg)) as full_im:
-                rgb = full_im.convert("RGB")
-            if frame.seq > 0:
-                self._cached_rgb = (frame.seq, rgb)
-                self._cached_view = None
-
-        async def _locate_on(rect: DisplayRect | None) -> tuple[tuple[int, int] | None, dict[str, Any]]:
-            if rect is not None:
-                bx, by, bw, bh = rect.x, rect.y, rect.w, rect.h
-            else:
-                bx, by, bw, bh = 0, 0, rgb.width, rgb.height
-            view_key = (frame.seq, bx, by, bw, bh)
-            if self._cached_view is not None and self._cached_view[0] == view_key and frame.seq > 0:
-                view_jpeg = self._cached_view[1]
-            else:
-                view = rgb.crop((bx, by, bx + bw, by + bh)) if rect is not None else rgb
-                if self.refine_ultrawide and bw > 2000:
-                    view = view.resize((bw // 2, bh // 2), Image.Resampling.LANCZOS)
-                view_jpeg = _encode_jpeg(view, quality=88)
-                if frame.seq > 0:
-                    self._cached_view = (view_key, view_jpeg)
-            prompt1 = f"Locate the center of: {desc}"
-            pt1, ms1, raw1 = await self._query(view_jpeg, prompt1)
-            if pt1 is None:
-                return None, {
-                    "pass1_ms": round(ms1, 1),
-                    "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
-                    "raw1": raw1,
-                    "refined": False,
-                }
-            px1, py1 = norm_to_pixels(pt1[0], pt1[1], bx, by, bw, bh)
-            if not self.refine_ultrawide or bw <= 2000:
-                return (px1, py1), {
-                    "pass1_ms": round(ms1, 1),
-                    "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
-                    "raw1": raw1,
-                    "refined": False,
-                }
-            # Pass 2: native-resolution crop centered on Pass 1 to sharpen small unlabeled ultrawide controls.
-            cx0, cy0, cw, ch = clamp_crop(px1, py1, self.crop_size[0], self.crop_size[1], (bx, by, bw, bh))
-            crop_jpeg = _encode_jpeg(rgb.crop((cx0, cy0, cx0 + cw, cy0 + ch)), quality=92)
-            prompt2 = f"This is a zoomed-in view around the target. Locate the exact center of: {desc}"
-            pt2, ms2, raw2 = await self._query(crop_jpeg, prompt2)
-            final = (px1, py1)
-            used_refine = False
-            if pt2 is not None:
-                # Guard against crop-edge hallucinations; compare shift against crop center too when Pass 1 clamped at an edge.
-                edge_hit = pt2[0] <= 15 or pt2[0] >= 985 or pt2[1] <= 15 or pt2[1] >= 985
-                rx, ry = norm_to_pixels(pt2[0], pt2[1], cx0, cy0, cw, ch)
-                ccx, ccy = cx0 + cw // 2, cy0 + ch // 2
-                shift = min(
-                    ((rx - px1) ** 2 + (ry - py1) ** 2) ** 0.5,
-                    ((rx - ccx) ** 2 + (ry - ccy) ** 2) ** 0.5,
-                )
-                if not edge_hit and shift <= 180.0:
-                    final = (rx, ry)
-                    used_refine = True
-            return final, {
-                "pass1_ms": round(ms1, 1),
-                "pass2_ms": round(ms2, 1),
-                "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
-                "raw1": raw1,
-                "raw2": raw2,
-                "refined": used_refine,
-            }
-
+        chosen = select_display(hint, display_rects(frame, displays=displays))
+        self.last_timing = {}
+        if not desc or (hint is not None and chosen is None):
+            return None
+        bounds = (chosen.x, chosen.y, chosen.w, chosen.h) if chosen else (0, 0, frame.width, frame.height)
+        _, _, bw, bh = bounds
+        if bw <= 0 or bh <= 0:
+            return None
         async with self._lock:
-            pt, timing = await _locate_on(chosen)
-            if pt is None and chosen is not None and len(rects) > 1:
-                for alt in rects:
-                    if alt == chosen:
-                        continue
-                    pt, alt_timing = await _locate_on(alt)
-                    if pt is not None:
-                        alt_timing["fallback_display"] = alt.label
-                        timing = alt_timing
-                        break
-        self.last_timing = timing
-        return pt
+            if self._client is None:
+                await self.start()
+            rgb, view_jpeg = await asyncio.to_thread(self._view, frame, bounds)
+            if rgb is not None:
+                self._cached_view = (frame.jpeg, bounds, rgb, view_jpeg)
+            pt1, ms1, raw1 = await self._query(view_jpeg, desc)
+            timing = {"pass1_ms": round(ms1, 1), "raw1": raw1, "refined": False}
+            final = norm_to_pixels(*pt1, *bounds) if pt1 is not None else None
+            if final is not None and self.refine_ultrawide and bw > 2000:
+                assert rgb is not None
+                px1, py1 = final
+                cx0, cy0, cw, ch = clamp_crop(px1, py1, *self.crop_size, bounds)
+                crop_jpeg = _encode_jpeg(rgb.crop((cx0, cy0, cx0 + cw, cy0 + ch)), quality=92)
+                pt2, ms2, raw2 = await self._query(crop_jpeg, desc)
+                timing.update(pass2_ms=round(ms2, 1), raw2=raw2)
+                if pt2 is None:
+                    final = None
+                elif all(15 < v < 985 for v in pt2):
+                    rx, ry = norm_to_pixels(*pt2, cx0, cy0, cw, ch)
+                    # Clamping near a screen edge can displace the crop center.
+                    shift_sq = min(
+                        (rx - px1) ** 2 + (ry - py1) ** 2,
+                        (rx - (cx0 + cw // 2)) ** 2 + (ry - (cy0 + ch // 2)) ** 2,
+                    )
+                    if shift_sq <= 320**2:
+                        final = (rx, ry)
+                        timing["refined"] = True
+            timing["total_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
+            self.last_timing = timing
+            return final

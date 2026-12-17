@@ -293,7 +293,7 @@
           "items": {"type": "object", "required": ["id", "name", "generic", "class", "categories", "defaults"], "additionalProperties": false,
             "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "generic": {"type": "string"}, "class": {"type": "string"}, "categories": {"type": "string"},
               "defaults": {"type": "array", "items": {"type": "string"}}}}},
-        "visible_windows": {"type": "array", "description": "Most recently focused visible window on each display, for the local full-desktop planner only.",
+        "visible_windows": {"type": "array", "description": "All mapped, non-hidden windows on each visible workspace, ordered by display, left and top. Local full-desktop planner only.",
           "items": {"type": "object", "required": ["display", "focused", "app", "title", "bounds", "handle"], "additionalProperties": false,
             "properties": {"display": {"type": "integer", "minimum": 1}, "focused": {"type": "boolean"}, "app": {"type": "string"}, "title": {"type": "string"}, "handle":{"type":"string"},
               "bounds": {"type": "array", "description": "Left, top, width and height in full desktop frame coordinates.", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4}}}},

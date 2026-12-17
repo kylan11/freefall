@@ -186,6 +186,38 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn live_confirmation_is_explicit_single_use_and_cancelled_on_takeover() {
+    let (mut client, mut brain, _) = drive_session();
+    client.cfg.confirm = ConfirmPolicy::Interactive;
+    let request = json!({"confirm_id": "c1", "summary": "Close window?", "countdown_s": 60});
+    brain.say(ev::LIVE_ACTIVITY, json!({"who":"agent","active":true}));
+    client.pump(T).unwrap();
+    brain.say(ev::CONFIRM_REQUEST, request.clone());
+    client.pump(T).unwrap();
+    for i in 0..4 {
+        let event = UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t: 0.02 * i as f64,
+        };
+        assert_eq!(client.on_user_event(event).unwrap(), Decision::Ignore);
+    }
+    assert!(!client.answer_confirmation("stale", true).unwrap());
+    assert!(client.answer_confirmation("c1", true).unwrap());
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id":"c1","approved":true})
+    );
+    assert!(!client.answer_confirmation("c1", true).unwrap());
+    brain.say(ev::CONFIRM_REQUEST, request);
+    client.pump(T).unwrap();
+    client.interrupt_live().unwrap();
+    brain.expect(ev::INPUT_NACK);
+    assert!(client.confirmation().is_none());
+    assert!(!client.answer_confirmation("c1", true).unwrap());
+}
+
+#[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
@@ -806,6 +838,63 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     drop(c);
     assert_eq!(h.released.borrow().last().unwrap(), &vec!["option".to_string()]);
     assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn close_needs_full_drive_and_a_failed_target_stops_the_batch() {
+    let close = r#"close "window 0123456789abcdef""#;
+    let (mut client, mut brain, _) = session(Mode::DryRun, false);
+    let preview = command(&mut brain, &mut client, json!([{"cmd_id":"p","line":close}]));
+    assert_eq!(
+        preview[0]["observed"]["planned"],
+        json!(["close window 0123456789abcdef"])
+    );
+    let (mut client, mut brain, _) = session(Mode::Background, true);
+    let private = command(&mut brain, &mut client, json!([{"cmd_id":"p","line":close}]));
+    assert_eq!(private[0]["error"], "off_target_app");
+    let (mut client, mut brain, handles) = drive_session();
+    let results = command(&mut brain, &mut client, json!([cmd("a", close), cmd("b", "press a")]));
+    assert_eq!(results[0]["error"], "bad_command: targeted window close unavailable");
+    assert_eq!(results[1]["error"], "bad_command: previous command failed");
+    assert!(handles.posted.borrow().is_empty());
+}
+
+#[test]
+fn pending_interruption_wins_over_commands_without_losing_the_event() {
+    let (mut client, mut brain, handles) = drive_session();
+    brain.say(ev::COMMANDS, json!({"cmds":[cmd("a","press a"),cmd("b","press b")]}));
+    brain.say(
+        ev::LIVE_ACTIVITY,
+        json!({"who":"agent","active":false,"interrupted":true}),
+    );
+    client.pump(T).unwrap();
+    assert!(matches!(client.pump(T).unwrap(), Some(BrainEvent::LiveActivity(_))));
+    let results = brain.expect(ev::COMMAND_RESULTS);
+    assert_eq!(results["results"].as_array().unwrap().len(), 2);
+    assert!(results["results"].as_array().unwrap().iter().all(|r| r["ok"] == false));
+    assert!(handles.posted.borrow().is_empty());
+}
+
+#[test]
+fn live_yields_to_local_stop_and_never_dispatches_until_paused() {
+    let (mut client, mut brain, handles) = drive_session();
+    client.start_live().unwrap();
+    brain.expect(ev::LIVE_START);
+    brain.say(ev::COMMANDS, json!({"cmds":[cmd("a","hold shift"),cmd("b","press b")]}));
+    client.pump(T).unwrap();
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["cmd_id"], "a");
+    client.interrupt_live().unwrap();
+    assert_eq!(brain.expect(ev::INPUT_NACK)["cmd_ids"], json!(["b"]));
+    assert_eq!(brain.expect(ev::COMMAND_RESULTS)["results"][0]["ok"], false);
+    client.on_dispatch = Some(|_| panic!("dispatch after stop"));
+    let results = command(
+        &mut brain,
+        &mut client,
+        json!([cmd("c", "wait 9000"), cmd("d", "press c")]),
+    );
+    assert!(results.iter().all(|r| r["ok"] == false));
+    assert_eq!(handles.posted.borrow().len(), 2);
+    assert!(handles.held.borrow().is_empty());
 }
 
 #[test]

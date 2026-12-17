@@ -22,6 +22,23 @@ const SENTINEL: &str = "\u{27e6}c\u{27e7}";
 const REPR_SENTINEL: &str = "\u{27e6}r\u{27e7}";
 const ALPHABET: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
 
+#[test]
+fn close_only_accepts_a_window_reference() {
+    let parse = |s| parse_line(s, None, None, 0, None, false).unwrap().to_json();
+    let parsed = parse(r#"close "window 0123456789abcdef""#);
+    assert_eq!(parsed["verb"], "close");
+    assert_eq!(parsed["args"], json!({"text":"window 0123456789abcdef"}));
+    for bad in [
+        "close",
+        "close kitty",
+        "close window ",
+        "close window a b",
+        "close window a;exit",
+    ] {
+        assert_eq!(parse(bad)["reason"], "close needs \"window HANDLE\"");
+    }
+}
+
 fn fixture() -> Value {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lines_cases.json");
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()

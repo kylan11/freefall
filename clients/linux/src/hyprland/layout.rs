@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Cursor {
@@ -82,12 +82,7 @@ impl Compositor {
             .filter_map(|space| {
                 let display = layout.outputs.iter().position(|o| o.name == space.monitor)? as u32 + 1;
                 let m = monitors.iter().find(|m| m.output.name == space.monitor)?;
-                let active = if m.special_workspace.name.is_empty() {
-                    &m.active_workspace
-                } else {
-                    &m.special_workspace
-                };
-                let visible = active.name == space.name;
+                let visible = m.visible_workspace() == space.name;
                 let windows = windows
                     .iter()
                     .filter(|w| w.mapped && !w.hidden && w.monitor == m.id && w.workspace.name == space.name)
@@ -110,12 +105,17 @@ impl Compositor {
     }
 
     fn dispatch(&self, cursor: &Cursor, action: String) -> Result<(), String> {
-        cursor.check(self.cursor()?)?;
-        if self.request(format!("/dispatch {action}").as_bytes())? != b"ok" {
-            return Err("workspace or window unavailable".into());
-        }
+        self.request_action(cursor, &action)?;
         // Only a successful focus dispatch may warp the cursor.
         cursor.last.set(self.cursor()?);
+        Ok(())
+    }
+
+    fn request_action(&self, cursor: &Cursor, action: &str) -> Result<(), String> {
+        cursor.check(self.cursor()?)?;
+        if self.request(format!("/dispatch {action}").as_bytes())? != b"ok" {
+            return Err("compositor rejected workspace or window action".into());
+        }
         Ok(())
     }
 
@@ -129,6 +129,9 @@ impl Compositor {
         }
         self.dispatch(cursor, format!(r#"hl.dsp.focus({{ monitor = "{output}" }})"#))?;
         let now = self.desktop(layout)?;
+        if !now.workspaces.iter().any(|s| s.focused && s.display == space.display) {
+            return Err("could not focus the requested display".into());
+        }
         if let Some(active) = now.workspaces.iter().find(|s| s.focused) {
             if active.name == space.name && active.display == space.display {
                 return Ok(());
@@ -187,13 +190,9 @@ impl Compositor {
                 .find(|s| s.windows.iter().any(|(_, h)| h == handle))
                 .ok_or("window closed")?;
             self.activate(cursor, layout, wanted)?;
-            let (_, windows) = self.snapshot(layout)?;
-            let window = windows
-                .iter()
-                .find(|w| w.mapped && !w.hidden && w.handle() == handle)
-                .ok_or("window changed")?;
-            self.focus_window(cursor, window)?;
-            return Ok(window.class.to_string());
+            let window = self.visible_window(layout, handle)?;
+            self.focus_window(cursor, &window)?;
+            return Ok(window.class);
         }
         super::apps::launch(name)
     }
@@ -202,11 +201,9 @@ impl Compositor {
         if self.active()? == window.address {
             return Ok(());
         }
-        let address = window.address.strip_prefix("0x").ok_or("unknown window")?;
-        let address = u64::from_str_radix(address, 16).map_err(err)?;
         self.dispatch(
             cursor,
-            format!(r#"hl.dsp.focus({{ window = "address:0x{address:x}" }})"#),
+            format!(r#"hl.dsp.focus({{ window = "{}" }})"#, window.selector()?),
         )?;
         if self.active()? != window.address {
             return Err("could not focus the requested window".into());
@@ -214,27 +211,50 @@ impl Compositor {
         Ok(())
     }
 
-    pub fn focus(&self, cursor: &Cursor, layout: &Layout, target: &KeyboardTarget) -> Result<(), String> {
-        if !self
-            .desktop(layout)?
-            .visible_windows
-            .iter()
-            .any(|w| w.handle == target.handle)
-        {
-            return Err("target window is no longer visible".into());
+    fn visible_window(&self, layout: &Layout, handle: &str) -> Result<Window, String> {
+        let (monitors, windows) = self.snapshot(layout)?;
+        let mut matches = windows
+            .into_iter()
+            .filter(|w| w.handle() == handle && monitors.iter().any(|m| m.shows(w)));
+        let window = matches.next().ok_or("target window is no longer visible")?;
+        if matches.next().is_some() {
+            return Err("ambiguous window handle".into());
         }
-        let windows: Vec<Window> = self.query(b"j/clients")?;
-        let window = windows
-            .iter()
-            .find(|w| w.handle() == target.handle)
-            .ok_or("target window changed")?;
+        Ok(window)
+    }
+
+    pub fn close_window(&self, cursor: &Cursor, layout: &Layout, handle: &str) -> Result<(), String> {
+        let window = self.visible_window(layout, handle)?;
+        self.request_action(
+            cursor,
+            &format!(r#"hl.dsp.window.close({{ window = "{}" }})"#, window.selector()?),
+        )?;
+        self.verify_closed(&window.address, Instant::now() + Duration::from_millis(450))
+    }
+
+    fn verify_closed(&self, address: &str, deadline: Instant) -> Result<(), String> {
+        loop {
+            let windows: Vec<Window> = self.query(b"j/clients")?;
+            // Moving or hiding the window changes its handle but is not a close.
+            if !windows.iter().any(|w| w.address == address) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("window did not close; check for a confirmation dialog".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn focus(&self, cursor: &Cursor, layout: &Layout, target: &KeyboardTarget) -> Result<(), String> {
+        let window = self.visible_window(layout, &target.handle)?;
         if self.active()? == window.address {
             return Ok(());
         }
         if !target.activate {
             return Err("keyboard focus changed".into());
         }
-        self.focus_window(cursor, window)
+        self.focus_window(cursor, &window)
     }
 
     pub fn cursor(&self) -> Result<(i32, i32), String> {
@@ -281,6 +301,29 @@ struct Monitor {
     special_workspace: Workspace,
 }
 
+impl Monitor {
+    fn visible_workspace(&self) -> &str {
+        if self.special_workspace.name.is_empty() {
+            &self.active_workspace.name
+        } else {
+            &self.special_workspace.name
+        }
+    }
+
+    fn shows(&self, w: &Window) -> bool {
+        w.monitor == self.id
+            && w.mapped
+            && !w.hidden
+            && w.workspace.name == self.visible_workspace()
+            && w.size[0] > 0
+            && w.size[1] > 0
+            && w.at[0] < self.output.x + self.output.width
+            && w.at[1] < self.output.y + self.output.height
+            && w.at[0].saturating_add(w.size[0]) > self.output.x
+            && w.at[1].saturating_add(w.size[1]) > self.output.y
+    }
+}
+
 #[derive(Deserialize)]
 struct Window {
     address: String,
@@ -298,6 +341,12 @@ struct Window {
 }
 
 impl Window {
+    fn selector(&self) -> Result<String, String> {
+        let address = self.address.strip_prefix("0x").ok_or("unknown window")?;
+        let address = u64::from_str_radix(address, 16).map_err(err)?;
+        Ok(format!("address:0x{address:x}"))
+    }
+
     fn handle(&self) -> String {
         let mut h = DefaultHasher::new();
         (&self.address, self.pid, self.monitor, &self.workspace.name, &self.class).hash(&mut h);
@@ -306,22 +355,13 @@ impl Window {
 }
 
 fn visible(layout: &Layout, monitors: &[Monitor], windows: &[Window]) -> Vec<VisibleWindow> {
-    layout
-        .outputs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, output)| {
-            let monitor = monitors.iter().find(|m| m.output.name == output.name)?;
-            let workspace = if monitor.special_workspace.name.is_empty() {
-                &monitor.active_workspace
-            } else {
-                &monitor.special_workspace
-            };
-            let window = windows
-                .iter()
-                .filter(|w| w.monitor == monitor.id && w.mapped && !w.hidden && w.workspace.name == workspace.name)
-                .min_by_key(|w| w.history as u32)?;
-            Some(VisibleWindow {
+    let mut shown = Vec::new();
+    for (i, output) in layout.outputs.iter().enumerate() {
+        let Some(monitor) = monitors.iter().find(|m| m.output.name == output.name) else {
+            continue;
+        };
+        for window in windows.iter().filter(|w| monitor.shows(w)) {
+            shown.push(VisibleWindow {
                 display: i as u32 + 1,
                 handle: window.handle(),
                 focused: window.history == 0,
@@ -333,9 +373,13 @@ fn visible(layout: &Layout, monitors: &[Monitor], windows: &[Window]) -> Vec<Vis
                     window.size[0],
                     window.size[1],
                 ],
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    shown.sort_by(|a, b| {
+        (a.display, a.bounds[0], a.bounds[1], &a.handle).cmp(&(b.display, b.bounds[0], b.bounds[1], &b.handle))
+    });
+    shown
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -438,35 +482,162 @@ pub fn dual_layout() -> Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn focus_dispatch_resyncs_only_its_own_warp() {
-        use std::os::unix::net::UnixListener;
+
+    const MONITORS: &str = r#"[{"name":"output","x":0,"y":0,"width":1000,"height":700,"transform":0,"scale":1,
+        "id":4,"focused":true,"activeWorkspace":{"name":"20"},"specialWorkspace":{"name":""}}]"#;
+    const CLIENTS: &str = r#"[{"monitor":4,"address":"0xacd","pid":315,"at":[10,25],"size":[980,660],"workspace":{"name":"20"},"mapped":true,"hidden":false,"class":"kitty","title":"Shell","focusHistoryID":1}]"#;
+    const CURSOR: (&str, &str) = ("j/cursorpos", r#"{"x":0,"y":0}"#);
+
+    fn with_mock(requests: Vec<(&str, &str)>, run: impl FnOnce(Compositor)) {
         let temp = tempfile::tempdir().unwrap();
         let c = Compositor(temp.path().join("mock.sock"));
-        let socket = UnixListener::bind(&c.0).unwrap();
-        let mock = std::thread::spawn(move || {
-            for (request, response) in [
-                ("j/cursorpos", r#"{"x":0,"y":0}"#),
+        let socket = std::os::unix::net::UnixListener::bind(&c.0).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for (request, response) in requests {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut stream = loop {
+                        match socket.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("missing request {request}: {e}"),
+                        }
+                    };
+                    let mut bytes = vec![0; request.len()];
+                    stream.read_exact(&mut bytes).unwrap();
+                    assert_eq!(bytes, request.as_bytes());
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            run(c);
+        });
+    }
+
+    #[test]
+    fn close_resolves_a_visible_handle_and_verifies_disappearance() {
+        let layout = Layout::new(serde_json::from_str(MONITORS).unwrap()).unwrap();
+        let handle = serde_json::from_str::<Vec<Window>>(CLIENTS).unwrap()[0].handle();
+        let close = r#"/dispatch hl.dsp.window.close({ window = "address:0xacd" })"#;
+        let snapshot = [("j/monitors", MONITORS), ("j/clients", CLIENTS)];
+        with_mock(snapshot.to_vec(), |c| {
+            assert!(
+                c.close_window(&Cursor::default(), &layout, "missing")
+                    .unwrap_err()
+                    .contains("no longer visible")
+            );
+        });
+        let mut requests = snapshot.to_vec();
+        requests.extend([CURSOR, (close, "rejected")]);
+        with_mock(requests, |c| {
+            assert!(
+                c.close_window(&Cursor::default(), &layout, &handle)
+                    .unwrap_err()
+                    .contains("rejected")
+            );
+        });
+        with_mock(vec![("j/clients", CLIENTS)], |c| {
+            assert!(
+                c.verify_closed("0xacd", Instant::now())
+                    .unwrap_err()
+                    .contains("did not close")
+            );
+        });
+        let mut requests = snapshot.to_vec();
+        requests.extend([CURSOR, (close, "ok"), ("j/clients", CLIENTS), ("j/clients", "[]")]);
+        with_mock(requests, |c| {
+            c.close_window(&Cursor::default(), &layout, &handle).unwrap()
+        });
+    }
+
+    #[test]
+    fn dispatch_ok_alone_cannot_confirm_focus() {
+        let window = serde_json::from_str::<Vec<Window>>(CLIENTS).unwrap().remove(0);
+        let other = ("j/activewindow", r#"{"address":"0xbad"}"#);
+        with_mock(
+            vec![
+                other,
+                CURSOR,
+                (r#"/dispatch hl.dsp.focus({ window = "address:0xacd" })"#, "ok"),
+                CURSOR,
+                other,
+            ],
+            |c| {
+                assert!(
+                    c.focus_window(&Cursor::default(), &window)
+                        .unwrap_err()
+                        .contains("could not focus")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn all_visible_tiles_keep_their_geometry_and_opaque_handles() {
+        let mut monitors: Vec<Monitor> = serde_json::from_str(MONITORS).unwrap();
+        let mut top = serde_json::from_str::<Vec<Monitor>>(MONITORS).unwrap().remove(0);
+        top.output.name = "upper".into();
+        top.output.y = -700;
+        top.id = 7;
+        top.focused = false;
+        monitors.push(top);
+        let layout = Layout::new(monitors.iter().map(|m| m.output.clone()).collect()).unwrap();
+        let tile = |address: &str, monitor, x, y, history| {
+            let mut w = serde_json::from_str::<Vec<Window>>(CLIENTS).unwrap().remove(0);
+            w.address = address.into();
+            w.at = [x, y];
+            w.size = [480, 300];
+            w.monitor = monitor;
+            w.history = history;
+            w
+        };
+        let mut windows = [
+            tile("0xa", 4, 500, 10, 0),
+            tile("0xb", 4, 10, 360, 1),
+            tile("0xc", 7, 100, -680, 2),
+            tile("0xd", 4, 10, 10, 3),
+            tile("0xe", 4, 500, 360, 4),
+        ];
+        windows[0].class = "Brave".into();
+        windows[4].mapped = false;
+        let shown = visible(&layout, &monitors, &windows);
+        assert_eq!(shown.len(), 4);
+        for (window, (i, display, x, y)) in
+            shown
+                .iter()
+                .zip([(2, 1, 100, 20), (3, 2, 10, 710), (1, 2, 10, 1060), (0, 2, 500, 710)])
+        {
+            assert_eq!(window.handle, windows[i].handle());
+            assert_eq!(window.display, display);
+            assert_eq!(window.bounds, [x, y, 480, 300]);
+            assert_eq!(window.focused, i == 0);
+        }
+        windows.reverse();
+        assert_eq!(visible(&layout, &monitors, &windows), shown);
+    }
+
+    #[test]
+    fn focus_dispatch_resyncs_only_its_own_warp() {
+        with_mock(
+            vec![
+                CURSOR,
                 (r#"/dispatch hl.dsp.focus({ monitor = "DP-1" })"#, "ok"),
                 ("j/cursorpos", r#"{"x":1000,"y":-540}"#),
                 ("j/cursorpos", r#"{"x":1001,"y":-540}"#),
-            ] {
-                let (mut stream, _) = socket.accept().unwrap();
-                let mut bytes = vec![0; request.len()];
-                stream.read_exact(&mut bytes).unwrap();
-                assert_eq!(bytes, request.as_bytes());
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-        });
-        let cursor = Cursor::default();
-        c.dispatch(&cursor, r#"hl.dsp.focus({ monitor = "DP-1" })"#.into())
-            .unwrap();
-        cursor.check((1000, -540)).unwrap();
-        assert_eq!(
-            c.dispatch(&cursor, "unexpected".into()).unwrap_err(),
-            "user moved pointer"
+            ],
+            |c| {
+                let cursor = Cursor::default();
+                c.dispatch(&cursor, r#"hl.dsp.focus({ monitor = "DP-1" })"#.into())
+                    .unwrap();
+                cursor.check((1000, -540)).unwrap();
+                assert_eq!(
+                    c.dispatch(&cursor, "unexpected".into()).unwrap_err(),
+                    "user moved pointer"
+                );
+            },
         );
-        mock.join().unwrap();
     }
 
     #[test]
@@ -501,11 +672,7 @@ mod tests {
 
     #[test]
     fn only_a_visible_window_on_the_active_workspace_can_describe_the_screen() {
-        let mut monitors: Vec<Monitor> = serde_json::from_str(
-            r#"[{"name":"output","x":0,"y":0,"width":1000,"height":700,"transform":0,"scale":1,
-            "id":4,"focused":true,"activeWorkspace":{"name":"20"},"specialWorkspace":{"name":""}}]"#,
-        )
-        .unwrap();
+        let mut monitors: Vec<Monitor> = serde_json::from_str(MONITORS).unwrap();
         let layout = Layout::new(vec![monitors[0].output.clone()]).unwrap();
         let windows:Vec<Window>=serde_json::from_str(
             r#"[{"monitor":4,"address":"0xacd","pid":315,"at":[10,25],"size":[980,660],"workspace":{"name":"20"},"mapped":true,"hidden":true,"class":"hidden","title":"Hidden","focusHistoryID":0},
@@ -519,6 +686,8 @@ mod tests {
         assert!(!shown[0].focused);
         assert_eq!(shown[0].bounds, [10, 25, 980, 660]);
         monitors[0].special_workspace.name = "special:test".into();
-        assert_eq!(visible(&layout, &monitors, &windows)[0].title, "Overlay");
+        let overlay = visible(&layout, &monitors, &windows);
+        assert_eq!(overlay.len(), 1);
+        assert_eq!(overlay[0].title, "Overlay");
     }
 }

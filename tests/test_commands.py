@@ -1,10 +1,19 @@
-from freefall.commands import Command, LineParser, Rejected, parse_all, parse_line
+from freefall.commands import MUTATING, Command, LineParser, Rejected, parse_all, parse_line
 
 
 def cmd(line, **kw):
     p = parse_line(line, **kw)
     assert isinstance(p, Command), p
     return p
+
+
+def test_close_only_accepts_a_window_reference():
+    parsed = cmd('close "window 0123456789abcdef"')
+    assert parsed.verb == "close" and parsed.verb in MUTATING
+    assert parsed.args == {"text": "window 0123456789abcdef"}
+    for bad in ("close", "close kitty", "close window ", "close window a b", "close window a;exit"):
+        result = parse_line(bad)
+        assert isinstance(result, Rejected) and result.reason == 'close needs "window HANDLE"'
 
 
 def test_numeric_bounds():

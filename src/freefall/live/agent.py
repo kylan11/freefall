@@ -285,6 +285,7 @@ class LiveAgent:
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
+        self.keyboard: dict | None = None
         # Bumped when an act or draw line is denied. A call queued behind the
         # denied one (waiting on act_lock) sees it change and does not run.
         self.denials = 0
@@ -330,6 +331,10 @@ class LiveAgent:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
             pass
+
+    def clear_audio(self) -> None:
+        while not self.audio_q.empty():
+            self.audio_q.get_nowait()
 
     # ------------------------------------------------------------------- pumps
     async def _audio(self) -> None:
@@ -480,7 +485,7 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
+            self.user_text = ev.text if local or ev.final else self.user_text + ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
@@ -512,7 +517,8 @@ class LiveAgent:
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
             if getattr(self.backend, "local_planner", False):
-                await s.emit("error", code="local_live", message=ev.text[:200])
+                code = "action_rejected" if ev.name == "action_rejected" else "local_live"
+                await s.emit("error", code=code, message=ev.text[:200])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -627,7 +633,9 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def tool_act(self, lines: list[str] | str = (), *, request_id: str | None = None) -> dict:
+    async def tool_act(
+        self, lines: list[str] | str = (), *, request_id: str | None = None, keyboard: dict | None = None
+    ) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -659,7 +667,11 @@ class LiveAgent:
                         return {"ok": False, "done": done, "error": err}
                     if request_id is not None and self._local_cancelled(request_id):
                         return {"ok": False, "done": done, "error": "cancelled"}
-                    out = await self.s.live_act([resolved])
+                    self.keyboard = keyboard
+                    try:
+                        out = await self.s.live_act([resolved])
+                    finally:
+                        self.keyboard = None
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()

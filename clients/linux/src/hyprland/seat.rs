@@ -99,6 +99,42 @@ pub struct Seat {
     symbols: BTreeMap<u32, u32>,
     start: Instant,
     stop: Arc<AtomicBool>,
+    cancel_cmd: Arc<AtomicBool>,
+}
+
+fn check_command(stop: &AtomicBool, cancel_cmd: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) || cancel_cmd.load(Ordering::Acquire) {
+        return Err("stopped by the user".into());
+    }
+    Ok(())
+}
+
+fn dispatch_ops(
+    ops: &[Op],
+    stop: &AtomicBool,
+    cancel_cmd: &AtomicBool,
+    releasing: bool,
+    mut send: impl FnMut(Op) -> Result<(), String>,
+) -> Result<(), String> {
+    for (i, op) in ops.iter().enumerate() {
+        if !releasing && let Err(reason) = check_command(stop, cancel_cmd) {
+            // Unicode key pairs share one planned event and are invisible to Held.
+            if i > 0 && matches!(op, Op::Key { press: false, .. }) {
+                send(op.clone())?;
+            }
+            return Err(reason);
+        }
+        send(op.clone())?;
+        if let Op::Sleep { mut ms } = *op {
+            while ms > 0 {
+                let slice = ms.min(4);
+                std::thread::sleep(Duration::from_millis(slice));
+                ms -= slice;
+                check_command(stop, cancel_cmd)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn observed_motion(cursor: &Cursor, point: (i32, i32)) -> Option<UserEventKind> {
@@ -160,7 +196,12 @@ fn key_slots(keys: impl IntoIterator<Item = u32>) -> Result<BTreeMap<u32, u32>, 
 }
 
 impl Seat {
-    pub fn new(compositor: Compositor, layout: Layout, stop: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn new(
+        compositor: Compositor,
+        layout: Layout,
+        stop: Arc<AtomicBool>,
+        cancel_cmd: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let conn = Connection::connect_to_env().map_err(err)?;
         let (globals, queue) = registry_queue_init::<Events>(&conn).map_err(err)?;
         let q = queue.handle();
@@ -185,6 +226,7 @@ impl Seat {
             symbols: BTreeMap::new(),
             start: Instant::now(),
             stop,
+            cancel_cmd,
         };
         s.keymap([0x20])?;
         Ok(s)
@@ -261,9 +303,7 @@ impl Seat {
             let deadline = Instant::now() + Duration::from_millis(32);
             loop {
                 self.queue.roundtrip(&mut state).map_err(err)?;
-                if self.stop.load(Ordering::Relaxed) {
-                    return Err("stopped".into());
-                }
+                check_command(&self.stop, &self.cancel_cmd)?;
                 if state.unavailable || state.ready || Instant::now() >= deadline {
                     break;
                 }
@@ -279,6 +319,7 @@ impl Seat {
             if !state.ready || state.unavailable {
                 return Ok(false);
             }
+            check_command(&self.stop, &self.cancel_cmd)?;
             method.commit_string(text.to_owned());
             method.commit(state.serial);
             // The protocol has no insertion receipt. Never retype after committing.
@@ -323,10 +364,7 @@ impl Seat {
     }
 
     fn dispatch(&mut self, ops: &[Op], releasing: bool) -> Result<(), String> {
-        for op in ops.iter().cloned() {
-            if !releasing && self.stop.load(Ordering::Relaxed) {
-                return Err("stopped".into());
-            }
+        dispatch_ops(ops, &self.stop, &self.cancel_cmd, releasing, |op| {
             let t = self.start.elapsed().as_millis() as u32;
             match op {
                 Op::Motion { x, y } => {
@@ -390,13 +428,10 @@ impl Seat {
                         self.keyboard.key(t, code, u32::from(press));
                     }
                 }
-                Op::Sleep { ms } => {
-                    self.queue.flush().map_err(err)?;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
+                Op::Sleep { .. } => self.queue.flush().map_err(err)?,
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn release(&mut self, back: bool) -> Result<Vec<String>, String> {
@@ -431,15 +466,25 @@ impl Seat {
 
 impl Input for Seat {
     fn open(&mut self, name: &str) -> Result<String, String> {
-        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() {
+        check_command(&self.stop, &self.cancel_cmd)?;
+        if !self.held.is_empty() {
             return Err("desktop navigation interrupted".into());
         }
         self.cursor.check(self.compositor.cursor()?)?;
         self.compositor.open(&self.cursor, &self.layout, name)
     }
 
+    fn close_window(&mut self, handle: &str) -> Result<(), String> {
+        check_command(&self.stop, &self.cancel_cmd)?;
+        if !self.held.is_empty() {
+            return Err("window close interrupted".into());
+        }
+        self.compositor.close_window(&self.cursor, &self.layout, handle)
+    }
+
     fn prepare_keyboard(&mut self, target: &freefall_client_core::protocol::KeyboardTarget) -> Result<(), String> {
-        if self.stop.load(Ordering::Relaxed) || !self.held.is_empty() {
+        check_command(&self.stop, &self.cancel_cmd)?;
+        if !self.held.is_empty() {
             return Err("keyboard input interrupted".into());
         }
         self.cursor.check(self.compositor.cursor()?)?;
@@ -458,6 +503,7 @@ impl Input for Seat {
         if mode != Mode::Drive || target.is_some() {
             return Err("full-screen Drive only".into());
         }
+        check_command(&self.stop, &self.cancel_cmd)?;
         if self.compositor.layout()? != self.layout {
             return Err("display layout changed, restart Live".into());
         }
@@ -491,6 +537,7 @@ impl Input for Seat {
         for e in events {
             if let Err(e) = self.apply(e, false) {
                 let _ = self.release(true);
+                let _ = self.queue.flush();
                 return Err(e);
             }
         }
@@ -511,7 +558,61 @@ impl Input for Seat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::lines::Button;
     use freefall_client_core::safety::{Decision, InputArbiter};
+
+    #[test]
+    fn stop_interrupts_drag_sleep_and_allows_release() {
+        let stop = AtomicBool::new(false);
+        let stops = super::super::CommandStops::default();
+        let (started, sleeping) = std::sync::mpsc::channel();
+        let mut sent = Vec::new();
+        let button = Button::Left;
+        let down = Op::Button { button, press: true };
+        let pause = Op::Sleep { ms: 1000 };
+        let ops = [down.clone(), pause.clone(), Op::Motion { x: 30., y: 30. }];
+        std::thread::scope(|scope| {
+            let requests = &stops;
+            scope.spawn(move || {
+                sleeping.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                requests.request();
+            });
+            let start = Instant::now();
+            let result = dispatch_ops(&ops, &stop, &stops.cancel_cmd, false, |op| {
+                if matches!(op, Op::Sleep { .. }) {
+                    started.send(()).unwrap();
+                }
+                sent.push(op);
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err(), "stopped by the user");
+            assert!(start.elapsed() < Duration::from_millis(500));
+        });
+        assert_eq!(sent, [down, pause]);
+        let up = Op::Button { button, press: false };
+        dispatch_ops(std::slice::from_ref(&up), &stop, &stops.cancel_cmd, true, |op| {
+            sent.push(op);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent.last(), Some(&up));
+    }
+
+    #[test]
+    fn stop_between_unicode_key_events_releases_only_the_pressed_key() {
+        let ops = input::ops(&[PlannedEvent::Unicode { text: "ab".into() }]).unwrap();
+        let stop = AtomicBool::new(false);
+        let cancel_cmd = AtomicBool::new(false);
+        let mut sent = Vec::new();
+        let result = dispatch_ops(&ops, &stop, &cancel_cmd, false, |op| {
+            sent.push(op);
+            cancel_cmd.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "stopped by the user");
+        assert_eq!(sent, ops[..2]);
+    }
 
     #[test]
     fn drag_checks_every_step_and_latches_a_one_pixel_takeover() {

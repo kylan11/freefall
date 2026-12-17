@@ -155,6 +155,14 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if cmd.verb == "close":
+            handle = cmd.args["text"].removeprefix("window ")
+            matches = [w for w in s.state.get("visible_windows", []) if w["handle"] == handle]
+            if len(matches) != 1:
+                return False
+            window = matches[0]
+            label = " ".join(f"{window.get('app', '')} {window.get('title', '')}".split())[:96]
+            what = f"Close {label or 'window'} on display {window['display']} ({handle})?"
         approved = await s.request(
             key,
             "confirm.request",
@@ -267,9 +275,9 @@ class WireSink(Executor):
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb in {"type", "press"} and getattr(s, "acting_owner", None) is asyncio.current_task():
-            backend = getattr(getattr(s, "live", None), "backend", None)
-            if getattr(backend, "local_planner", False) and getattr(backend, "keyboard", None):
-                item["keyboard"] = backend.keyboard
+            live = getattr(s, "live", None)
+            if getattr(getattr(live, "backend", None), "local_planner", False) and live.keyboard:
+                item["keyboard"] = live.keyboard
         if cmd.verb == "copy":
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.

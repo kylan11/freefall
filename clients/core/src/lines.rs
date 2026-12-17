@@ -6,7 +6,7 @@
 //! drag X1 Y1 X2 Y2    scroll X Y DX DY                       type "text"
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
-//! open "App or folder"
+//! open "App or folder"     close "window HANDLE"
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
 //! ```
 //!
@@ -85,6 +85,9 @@ pub enum Line {
     /// events, but it acts.
     Open {
         target: String,
+    },
+    Close {
+        handle: String,
     },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
@@ -325,6 +328,16 @@ pub fn parse(line: &str) -> Result<Line, String> {
             ms if (0..=MAX_WAIT_MS as i64).contains(&ms) => Line::Wait { ms: ms as u64 },
             _ => return Err("wait out of range".into()),
         },
+        "close" => {
+            let target = unquote(quoted)?;
+            let handle = target
+                .strip_prefix("window ")
+                .filter(|h| {
+                    (1..=64).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                })
+                .ok_or("close needs \"window HANDLE\"")?;
+            Line::Close { handle: handle.into() }
+        }
         "open" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()

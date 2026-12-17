@@ -26,7 +26,7 @@ __all__ = [
     "DEFAULT_LIVE",
 ]
 
-DEFAULT_LIVE = "omni:gemma-4-E4B"
+DEFAULT_LIVE = "omni:qwen3-omni-30b-a3b"
 LIVE_VENDORS = {
     "omni": "omni",
     "minicpm": "omni",

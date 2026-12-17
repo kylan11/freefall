@@ -62,6 +62,10 @@ pub trait Input {
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
+    fn close_window(&mut self, _handle: &str) -> Result<(), String> {
+        Err("bad_command: targeted window close unavailable".into())
+    }
+
     fn prepare_keyboard(&mut self, _target: &crate::protocol::KeyboardTarget) -> Result<(), String> {
         Err("window-bound keyboard input unavailable".into())
     }

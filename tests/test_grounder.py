@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from io import BytesIO
+from unittest.mock import AsyncMock
 
+import pytest
 from PIL import Image
 
 from freefall.live.grounder import (
     LocalVLMGrounder,
     clamp_crop,
+    default_grounder_paths,
     display_rects,
     norm_to_pixels,
     parse_display_hint,
@@ -17,6 +20,48 @@ from freefall.live.grounder import (
     select_display,
 )
 from freefall.types import Frame
+
+
+def test_grounder_prefers_2b_pair_and_respects_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("FREEFALL_GROUNDER_MODEL", "FREEFALL_GROUNDER_MMPROJ"):
+        monkeypatch.delenv(key, raising=False)
+    cache = tmp_path / ".cache"
+    base = cache / "freefall-minicpm/grounding"
+    for root in (base / "gui-owl-4b", base / "gui-owl-2b", cache / "freefall-phase2-models/gui-owl-2b"):
+        root.mkdir(parents=True)
+        model = root / "GUI-Owl-test.Q4_K_M.gguf"
+        projector = root / "GUI-Owl-test.mmproj-Q8_0.gguf"
+        for path in (model, projector, root / "GUI-Owl-test.Q3_K.gguf", root / "GUI-Owl-test.mmproj-F16.gguf"):
+            path.touch()
+        assert default_grounder_paths() == (model, projector)
+    monkeypatch.setenv("FREEFALL_GROUNDER_MODEL", str(tmp_path / "override"))
+    assert default_grounder_paths() == (tmp_path / "override", projector)
+    monkeypatch.setenv("FREEFALL_GROUNDER_MMPROJ", str(tmp_path / "projector"))
+    assert default_grounder_paths() == (tmp_path / "override", tmp_path / "projector")
+
+
+def test_co_resident_server_parameters(tmp_path, monkeypatch):
+    grounder = LocalVLMGrounder(tmp_path / "model", tmp_path / "projector", server_bin="fixture")
+    assert grounder.crop_size == (800, 480)
+    spawn = AsyncMock(side_effect=OSError("intercepted"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    try:
+        with pytest.raises(OSError, match="intercepted"):
+            asyncio.run(grounder.start())
+    finally:
+        asyncio.run(grounder.close())
+    args = spawn.await_args.args
+    for flag, value in {
+        "-c": "2048",
+        "-np": "1",
+        "-ctk": "q8_0",
+        "-ctv": "q8_0",
+        "-fa": "on",
+        "--image-max-tokens": "512",
+        "--image-min-tokens": "256",
+    }.items():
+        assert args[args.index(flag) + 1] == value
 
 
 def _dual_frame() -> Frame:
@@ -130,15 +175,47 @@ def test_locate_reuses_identical_view_bytes_for_same_frame_seq():
     assert seen_bytes[0] is seen_bytes[1]
 
 
-def test_locate_falls_back_to_other_display_on_terminate_and_accepts_clamped_edge_refine():
+@pytest.mark.parametrize("hint", ["upper", "lower", "top", "bottom", "1", "2", "display 2", "left", "right"])
+def test_explicit_miss_never_queries_a_second_display(hint):
+    frame = _dual_frame()
+    if hint in {"left", "right"}:
+        frame.meta["displays"] = [
+            {"id": i + 1, "origin": [i * 1720, 0], "width_pt": 1720, "height_pt": 1080} for i in range(2)
+        ]
+    g = LocalVLMGrounder()
+    g._client = object()
+    g._query = AsyncMock(side_effect=[(None, 10.0, "failure"), ((500, 500), 10.0, "wrong monitor")])
+    assert asyncio.run(g.locate(f"[{hint}] Green button", frame)) is None
+    g._query.assert_awaited_once()
+    assert "fallback_display" not in g.last_timing
+
+
+def test_unavailable_hint_abstains_before_loading_or_decoding():
+    g = LocalVLMGrounder()
+    g.start = AsyncMock()
+    frame = Frame(b"", 1000, 800, 1)
+    for hint in ("left", "right", "upper", "2"):
+        assert asyncio.run(g.locate(f"[{hint}] Save", frame)) is None
+    g.start.assert_not_awaited()
+
+
+def test_single_screen_reuses_original_jpeg():
+    frame = _dual_frame()
+    frame.meta.clear()
+    g = LocalVLMGrounder(refine_ultrawide=False)
+    g._client = object()
+    g._query = AsyncMock(return_value=((250, 500), 1.0, ""))
+    assert asyncio.run(g.locate("[1] button", frame)) == (860, 1260)
+    assert g._query.call_args.args[0] is frame.jpeg
+
+
+def test_locate_accepts_clamped_edge_refine_on_requested_display():
     frame = _dual_frame()
     g = LocalVLMGrounder(refine_ultrawide=True, crop_size=(800, 480))
     g._client = object()  # type: ignore[assignment]
 
-    # Upper returns terminate; fallback locates on lower (with Pass 1 near bottom edge and Pass 2 centered).
     responses = iter(
         [
-            (None, 50.0, '{"action":"terminate","status":"failure"}'),
             ((741, 1000), 80.0, '{"action":"left_click","coordinate":[741,1000]}'),
             ((500, 514), 60.0, '{"action":"left_click","coordinate":[500,514]}'),
         ]
@@ -148,14 +225,45 @@ def test_locate_falls_back_to_other_display_on_terminate_and_accepts_clamped_edg
         return next(responses)
 
     g._query = fake_query  # type: ignore[method-assign]
-    pt = asyncio.run(g.locate("[upper] Green button", frame))
+    pt = asyncio.run(g.locate("[lower] Green button", frame))
     assert pt == (2549, 2287)
-    assert g.last_timing["fallback_display"] == "lower"
     assert g.last_timing["refined"] is True
 
-    # Absent on both monitors still returns None cleanly.
-    async def absent_query(jpeg: bytes, prompt: str):
-        return None, 40.0, '{"action":"terminate","status":"failure"}'
 
-    g._query = absent_query  # type: ignore[method-assign]
-    assert asyncio.run(g.locate("[upper] Nonexistent icon", frame)) is None
+def test_refinement_miss_abstains_on_requested_monitor():
+    grounder = LocalVLMGrounder()
+    grounder._client = object()
+    grounder._query = AsyncMock(side_effect=[((500, 500), 2, "approximate"), (None, 1, "failure")])
+    assert asyncio.run(grounder.locate("[lower] target", _dual_frame())) is None
+    assert grounder._query.await_count == 2
+
+
+@pytest.mark.parametrize(("x", "shift"), [(812, 250), (900, 320), (902, 0), (985, 0), (15, 0)])
+def test_refinement_uses_clean_description_and_limits_shift(x, shift):
+    grounder = LocalVLMGrounder()
+    grounder._client = object()
+    grounder._query = AsyncMock(side_effect=[((500, 500), 2, "first"), ((x, 500), 1, "second")])
+    assert asyncio.run(grounder.locate("[lower] eyedropper", _dual_frame())) == (1720 + shift, 1800)
+    assert [call.args[1] for call in grounder._query.await_args_list] == ["eyedropper", "eyedropper"]
+    assert grounder.last_timing["refined"] is bool(shift)
+
+
+def test_resizing_and_zoom_preserve_target_coordinates():
+    frame = _dual_frame()
+    image = Image.new("RGB", (frame.width, frame.height))
+    image.paste((0, 255, 0), (3162, 1323, 3186, 1347))
+    buf = BytesIO()
+    image.save(buf, "JPEG", quality=85)
+    marked = Frame(buf.getvalue(), frame.width, frame.height, frame.t, meta=frame.meta)
+    grounder = LocalVLMGrounder()
+    grounder._client = object()
+
+    async def center_of_marker(jpeg, prompt):
+        with Image.open(BytesIO(jpeg)) as view:
+            x1, y1, x2, y2 = view.getchannel("G").point(lambda x: 255 if x > 128 else 0).getbbox()
+            return (round((x1 + x2) * 500 / view.width), round((y1 + y2) * 500 / view.height)), 1, "marker"
+
+    grounder._query = center_of_marker
+    x, y = asyncio.run(grounder.locate("[lower] green marker", marked))
+    assert (x - 3174) ** 2 + (y - 1335) ** 2 < 24**2
+    assert grounder.last_timing["refined"]

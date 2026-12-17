@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 from contextlib import suppress
 from io import BytesIO
@@ -27,16 +28,117 @@ def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image], di
         raise ValueError("freefall-omni supports at most two displays")
     with Image.open(BytesIO(frame.jpeg)) as image:
         for r in rects:
-            view = image.crop((r.x, r.y, r.x + r.w, r.y + r.h)).convert("RGB")
+            view = image.crop((r.x, r.y, r.x + r.w, r.y + r.h))
             sample = view.resize((80, 45), Image.Resampling.BOX).convert("L")
             last = previous.get(r)
-            if last is not None and ImageStat.Stat(ImageChops.difference(last, sample)).mean[0] < 2.0:
-                continue
+            if last is not None:
+                delta = ImageChops.difference(last, sample)
+                if delta.getextrema()[1] < 24 and ImageStat.Stat(delta).mean[0] < 2.0:
+                    continue
             view.thumbnail((1280, 540) if r.w > 2000 else (800, 450), Image.Resampling.LANCZOS)
             buf = BytesIO()
             view.save(buf, "JPEG", quality=80)
             changes.append((r, sample, view.size, base64.b64encode(buf.getvalue()).decode("ascii")))
     return changes
+
+
+def _valid_bounds(bounds) -> bool:
+    return (
+        isinstance(bounds, (list, tuple))
+        and len(bounds) == 4
+        and all(type(n) is int for n in bounds)
+        and min(bounds[2:]) > 0
+    )
+
+
+def _sides(window: dict, visible: list[dict]) -> list[str]:
+    peers = [w.get("bounds") for w in visible if w.get("display") == window.get("display")]
+    if len(peers) < 2 or not all(_valid_bounds(b) for b in peers):
+        return []
+    bounds = window["bounds"]
+    result = []
+    for axis, low, high in ((0, "left", "right"), (1, "top", "bottom")):
+        before = any(b[axis] + b[axis + 2] <= bounds[axis] for b in peers)
+        after = any(bounds[axis] + bounds[axis + 2] <= b[axis] for b in peers)
+        if before != after:
+            result.append(high if before else low)
+    return result
+
+
+class _MissingWindow(ValueError):
+    pass
+
+
+def _unique(matches: list[dict], target: str) -> dict:
+    if not matches:
+        raise _MissingWindow(f"No visible window matches {target!r}")
+    if len(matches) != 1 or not matches[0].get("handle"):
+        raise ValueError(f"Ambiguous window {target!r}")
+    return matches[0]
+
+
+_ALIASES = {
+    "brave": {"brave-browser"},
+    "brave-browser": {"brave"},
+    "browser": {"brave", "brave-browser", "firefox", "chromium", "google-chrome", "zen"},
+    "terminal": {"kitty", "alacritty", "foot", "konsole", "org.kde.konsole", "wezterm", "com.mitchellh.ghostty"},
+    "paint": {"kolourpaint"},
+    "video": {"mpv", "vlc"},
+    "player": {"mpv", "vlc"},
+}
+_SIDES = {"left", "right", "top", "bottom"}
+_APP_NAMES = set().union(*_ALIASES.values())
+_HANDLE = re.compile(r"(?:0x[0-9a-f]+|[0-9a-f]{16})")
+
+
+def _visible_target(target: str, visible: list[dict], slots: dict[int, str] | None = None) -> dict:
+    wanted = " ".join(target.casefold().split())
+    slot, _, rest = wanted.partition(" ")
+    if slot in ("upper", "lower"):
+        visible = [w for w in visible if (slots or {}).get(w.get("display"), w.get("slot", w.get("display"))) == slot]
+        wanted = rest
+    handle = wanted.removeprefix("window ")
+    exact = [w for w in visible if w.get("handle") == handle]
+    if exact or wanted.startswith("window ") or _HANDLE.fullmatch(wanted):
+        return _unique(exact, target)
+
+    words = wanted.removesuffix(" window").split()
+    side = None
+    if words and words[0] in _SIDES:
+        side = words.pop(0)
+    elif words and words[-1] in _SIDES:
+        side = words.pop()
+        if words[-2:] == ["on", "the"]:
+            del words[-2:]
+        elif words[-1:] == ["on"]:
+            words.pop()
+    wanted = " ".join(words).removesuffix(" window")
+    if side:
+        visible = [w for w in visible if side in _sides(w, visible)]
+        if not wanted:
+            return _unique(visible, target)
+    if wanted in {"focused", "current"}:
+        return _unique([w for w in visible if w.get("focused")], target)
+
+    known_apps = _ALIASES.keys() | _APP_NAMES
+    terms = [wanted] if wanted in known_apps else wanted.split()
+    app_query = not known_apps.isdisjoint(terms)
+
+    def matches(w: dict) -> bool:
+        names = {(w.get(key) or "").casefold() for key in ("app", "class")}
+        if app_query:
+            # A browser tab about Kitty cannot establish that the window is a terminal.
+            names |= {name.rsplit(".", 1)[-1] for name in names}
+            return all(term in names or not names.isdisjoint(_ALIASES.get(term, ())) for term in terms)
+        names.add((w.get("title") or "").casefold())
+        return bool(wanted) and (wanted in names or (len(wanted) >= 2 and any(wanted in name for name in names)))
+
+    return _unique([w for w in visible if matches(w)], target)
+
+
+def _monitor_window(slot: str, visible: list[dict], slots: dict[int, str]) -> dict:
+    candidates = [w for w in visible if slots.get(w.get("display")) == slot]
+    return _unique([w for w in candidates if w.get("focused")] or candidates, slot)
 
 
 def _focus(target: str, state: dict) -> str:
@@ -49,30 +151,25 @@ def _focus(target: str, state: dict) -> str:
         return "workspace " + target.strip().split(maxsplit=1)[1]
     visible = state.get("visible_windows", [])
     if wanted in ("upper", "lower"):
-        slot_map = state.get("_display_slots") or {}
-        for window in visible:
-            if slot_map.get(window.get("display")) == wanted:
-                return "window " + window["handle"]
-    for window in visible:
-        if any(wanted == window.get(key, "").casefold() for key in ("app", "class", "title")):
-            return "window " + window["handle"]
-    for space in spaces:
-        for app, handle in space.get("windows", []):
-            if wanted == app.casefold():
-                return "window " + handle
-    if len(wanted) >= 2:
-        vis_matches = [
-            window["handle"]
-            for window in visible
-            if any(wanted in window.get(key, "").casefold() for key in ("app", "class", "title"))
+        return "window " + _monitor_window(wanted, visible, state.get("_display_slots", {}))["handle"]
+    slots = state.get("_display_slots", {})
+    words = wanted.removesuffix(" window").split()
+    try:
+        return "window " + _visible_target(target, visible, slots)["handle"]
+    except _MissingWindow:
+        if words and (words[0] in _SIDES | {"upper", "lower", "window"} or words[-1] in _SIDES):
+            raise
+    for exact in (True, False):
+        if not exact and len(wanted) < 2:
+            break
+        others = [
+            {"handle": handle}
+            for space in spaces
+            for app, handle in space.get("windows", [])
+            if (wanted == app.casefold() if exact else wanted in app.casefold())
         ]
-        if len(vis_matches) == 1:
-            return "window " + vis_matches[0]
-        ws_matches = [
-            handle for space in spaces for app, handle in space.get("windows", []) if wanted in app.casefold()
-        ]
-        if len(ws_matches) == 1:
-            return "window " + ws_matches[0]
+        if others:
+            return "window " + _unique(others, target)["handle"]
     apps = state.get("applications") or []
     for app in apps:
         if any(wanted == app.get(key, "").casefold() for key in ("id", "name", "class")) or any(
@@ -118,6 +215,7 @@ class OmniBackend:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task | None = None
         self._write_lock = asyncio.Lock()
+        self._frame_lock = asyncio.Lock()
         self._events: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._closed = False
         if chunk_ms is None:
@@ -126,11 +224,12 @@ class OmniBackend:
             raise ValueError("chunk_ms must be positive")
         self._chunk_bytes = self.audio_rate * chunk_ms // 1000 * 2
         self._audio = bytearray()
+        self._muted = False
         self._previous: dict[DisplayRect, Image.Image] = {}
         self._last_frame_t: dict[str, float] = {}
         self._pending_frames: dict[str, tuple[DisplayRect, Image.Image, int, int, str, float]] = {}
         self._flush_tasks: dict[str, asyncio.Task] = {}
-        self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "1.5"))
+        self._frame_gap_s = float(os.environ.get("FREEFALL_OMNI_FRAME_GAP_S", "0.35"))
         self._hints: dict[str, str] = {}
         self._display_slots: dict[int, str] = {}
         self._last_window_state: str = ""
@@ -187,13 +286,27 @@ class OmniBackend:
                     if not ready.done():
                         raise RuntimeError(msg["message"])
                     self._events.put_nowait(LiveEvent("error", text=msg["message"]))
+                elif event == "heard":
+                    text = (msg.get("text") or "").strip()
+                    if text and not self._muted:
+                        final = bool(msg.get("final", False))
+                        emit_telemetry("heard", text=text, final=final)
+                        self._events.put_nowait(LiveEvent("transcript_in", text=text, final=final))
                 elif event == "listening":
-                    self._events.put_nowait(LiveEvent("activity", active=bool(msg.get("active"))))
+                    self._events.put_nowait(LiveEvent("activity", active=not self._muted and bool(msg.get("active"))))
                 elif event == "reasoning":
                     self._reasoning = True
                     self._events.put_nowait(LiveEvent("agent_activity", active=True))
                 elif event == "action":
-                    self._action(msg)
+                    try:
+                        self._action(msg)
+                    except ValueError as exc:
+                        reason = f"{msg['op']}: {exc}"[:200]
+                        self._events.put_nowait(LiveEvent("error", name="action_rejected", text=reason))
+                        if self._reasoning:
+                            self._reasoning = False
+                            self._events.put_nowait(LiveEvent("agent_activity", active=False))
+                        await self._send("note", text=f"[failed] {reason}")
             raise RuntimeError("freefall-omni closed stdout")
         except Exception as exc:
             if self._closed:
@@ -228,6 +341,8 @@ class OmniBackend:
             await self._write(op, **fields).drain()
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
+        if self._muted:
+            return
         self._audio.extend(resample_pcm16(pcm, rate, self.audio_rate))
         while len(self._audio) >= self._chunk_bytes:
             chunk = self._audio[: self._chunk_bytes]
@@ -246,36 +361,29 @@ class OmniBackend:
                 return raw
         return None
 
-    async def _sync_window_state(self) -> None:
+    async def sync_window_state(self) -> None:
         state = self._session.state if self._session is not None else None
         if not isinstance(state, dict):
             return
-        visible = state.get("visible_windows") or []
-        if not visible:
+        visible = [w for w in state.get("visible_windows") or [] if isinstance(w, dict)]
+        if not visible and not self._last_window_state:
             return
-        parts: list[str] = []
+        parts = []
         for w in visible:
-            if not isinstance(w, dict):
-                continue
             idx = w.get("display")
-            slot = self._display_slots.get(idx)
-            if slot is None:
-                continue
-            app = str(w.get("app") or "").strip()
-            title = str(w.get("title") or "").strip()
-            label = app or title
-            if title and app.lower() in ("python", "python3", ""):
-                label = title[:32]
-            elif title and title.lower() != app.lower() and len(title) <= 24:
-                label = f"{app} ({title})"
-            if not label:
-                continue
+            slot = self._display_slots.get(idx, f"display {idx}")
+            app = " ".join(str(w.get("app") or "").split())[:64]
+            title = " ".join(str(w.get("title") or "").split())[:64]
+            label = app or title or "unnamed"
+            if app and title and title.casefold() != app.casefold():
+                label += f" ({title})"
+            fields = [f"{slot}: {label}", f"handle={w.get('handle', '?')}", *_sides(w, visible)]
+            if bounds := w.get("bounds"):
+                fields.append("xywh=" + ",".join(map(str, bounds)))
             if w.get("focused"):
-                label += " (focused)"
-            parts.append(f"{slot}: {label}")
-        if not parts:
-            return
-        summary = "[windows] " + " | ".join(parts)
+                fields.append("(focused)")
+            parts.append(" ".join(fields))
+        summary = "[windows] " + (" | ".join(parts) or "none")
         if summary != self._last_window_state:
             self._last_window_state = summary
             await self._send("state", text=summary)
@@ -283,9 +391,8 @@ class OmniBackend:
     async def _emit_frame(
         self, slot: str, r: DisplayRect, sample: Image.Image, w: int, h: int, jpeg: str, t: float
     ) -> None:
-        self._hints[slot] = "1" if r.label == "primary" else r.label
+        self._hints[slot] = str(r.index) if r.label == "primary" else r.label
         self._display_slots[r.index] = slot
-        await self._sync_window_state()
         await self._send("frame", display=slot, jpeg_b64=jpeg, w=w, h=h)
         self._previous[r] = sample
         self._last_frame_t[slot] = t
@@ -294,24 +401,32 @@ class OmniBackend:
 
     async def _flush_slot(self, slot: str, delay: float) -> None:
         await asyncio.sleep(delay)
-        pending = self._pending_frames.pop(slot, None)
-        if pending is None or self._closed:
-            return
-        r, sample, w, h, jpeg, t = pending
-        with suppress(ConnectionError):
-            await self._emit_frame(slot, r, sample, w, h, jpeg, t)
+        async with self._frame_lock:
+            pending = self._pending_frames.pop(slot, None)
+            if pending is not None and not self._closed:
+                with suppress(ConnectionError):
+                    await self._emit_frame(slot, *pending)
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        # A deferred flush must not change the comparison image mid-decode.
+        async with self._frame_lock:
+            return await self._update_frames(frame)
+
+    async def _update_frames(self, frame: Frame) -> bool:
         displays = self._displays(frame)
         for r in display_rects(frame, displays=displays):
             self._display_slots[r.index] = "lower" if r.label in ("lower", "right") else "upper"
         changes = await asyncio.to_thread(_changed_displays, frame, self._previous, displays)
-        if not changes:
-            await self._sync_window_state()
+        await self.sync_window_state()
+        changed_slots = {self._display_slots[r.index] for r, *_ in changes}
+        # A transient change may have reverted before the throttle expired.
+        for slot in self._pending_frames.keys() - changed_slots:
+            self._pending_frames.pop(slot)
+            self._flush_tasks.pop(slot).cancel()
         sent = False
         for r, sample, (w, h), jpeg in changes:
             # The engine has two slots. Keep physical hints for the grounder.
-            slot = "lower" if r.label in ("lower", "right") else "upper"
+            slot = self._display_slots[r.index]
             prev_t = self._last_frame_t.get(slot, -1e9)
             remaining = self._frame_gap_s - (frame.t - prev_t) if frame.t > 0 and prev_t > 0 else 0.0
             if remaining > 0:
@@ -329,13 +444,20 @@ class OmniBackend:
         return sent
 
     async def send_text(self, text: str) -> None:
-        if text.strip() not in ("/mic on", "/mic off"):
-            await self._send("text", text=text)
+        if text.strip() in ("/mic on", "/mic off"):
+            self._muted = text.strip() == "/mic off"
+            self._audio.clear()
+            if self._in_flight or self._reasoning:
+                self._cancel()
+            self._events.put_nowait(LiveEvent("activity", active=False))
+            await self._send("cancel")
+            return
+        await self._send("text", text=text)
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         if call_id in self._cancelled or call_id not in self._in_flight:
             return
-        call_text = self._in_flight.pop(call_id)
+        call_text = self._in_flight[call_id]
         if self._session is not None and result.get("ok") and not call_text.startswith(("type(", "say(")):
             # Flush post-action UI updates (e.g. opened menus/dialogs) immediately before [done].
             self._last_frame_t.clear()
@@ -351,12 +473,15 @@ class OmniBackend:
                     self._frame_event = None
             if call_id in self._cancelled:
                 return
-        await self._sync_window_state()
+        await self.sync_window_state()
+        if self._in_flight.pop(call_id, None) is None:
+            return
         if not self._in_flight and self._reasoning:
             self._reasoning = False
             self._events.put_nowait(LiveEvent("agent_activity", active=False))
         status = "done" if result.get("ok") else "failed"
         detail = result.get("error") or " ".join(result.get("done", []))
+        emit_telemetry("omni_result", call=call_text, ok=bool(result.get("ok")), error=result.get("error"))
         note = f"[{status}] {call_text or name} {detail}".strip()
         await self._send("note", text=" ".join(note.split())[:240])
 
@@ -380,6 +505,7 @@ class OmniBackend:
         self._events.put_nowait(LiveEvent("interrupted"))
 
     def interrupt(self) -> None:
+        self._audio.clear()
         self._cancel()
         with suppress(ConnectionError):
             self._write("cancel")
@@ -393,8 +519,7 @@ class OmniBackend:
             or not isinstance(args, list)
             or not all(isinstance(a, str) for a in args)
         ):
-            self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni arguments: {op}"))
-            return
+            raise ValueError("Invalid arguments")
         raw_slot = display
         display = self._hints.get(display, display) if display is not None else None
 
@@ -402,6 +527,9 @@ class OmniBackend:
             return "@" + quote(f"[{display}] {desc}" if display else desc)
 
         lines: list[str]
+        state = getattr(self._session, "state", None) or {}
+        visible = state.get("visible_windows") or []
+        keyboard = None
         match op, args:
             case "idle", _:
                 if self._reasoning:
@@ -409,9 +537,11 @@ class OmniBackend:
                     self._reasoning = False
                 return
             case "cancel", _:
-                self._cancel()
+                if self._in_flight or self._reasoning:
+                    self._cancel()
                 return
             case "say", [text]:
+                emit_telemetry("omni_action", call="say", line="say")
                 self._events.put_nowait(LiveEvent("transcript_out", text=text))
                 self._events.put_nowait(LiveEvent("turn_complete"))
                 self._events.put_nowait(LiveEvent("agent_activity", active=False))
@@ -428,35 +558,61 @@ class OmniBackend:
             case "scroll", [direction] if direction in ("down", "up"):
                 # Linux maps positive dy to wheel button 5 (down).
                 lines = [f"scroll {ref('center')} 0 {5 if direction == 'down' else -5}"]
+            case "scroll", [target, direction] if raw_slot and target.strip() and direction in ("down", "up"):
+                candidates = [w for w in visible if self._display_slots.get(w.get("display")) == raw_slot]
+                with suppress(ValueError):
+                    window = _visible_target(target, candidates, self._display_slots)
+                    if _valid_bounds(window.get("bounds")):
+                        target = "window " + window["handle"]
+                lines = [f"scroll {ref(target)} 0 {5 if direction == 'down' else -5}"]
             case "type", [text]:
                 lines = [f"type {quote(text)}"]
+                if focused := [w for w in visible if w.get("focused")]:
+                    window = _unique(focused, "focused window")
+                    keyboard = {"handle": window["handle"], "activate": False}
             case "type", [target, text] if raw_slot is not None:
                 lines = [f"click {ref(target)}", f"type {quote(text)}"]
             case "press", [keys]:
                 lines = [f"press {keys}"]
-                if raw_slot is not None and self._session is not None:
-                    visible = (self._session.state or {}).get("visible_windows") or []
-                    for w in visible:
-                        if isinstance(w, dict) and self._display_slots.get(w.get("display")) == raw_slot:
-                            if not w.get("focused") and w.get("handle"):
-                                lines.insert(0, f"open {quote('window ' + w['handle'])}")
-                            break
+                if raw_slot is not None:
+                    window = _monitor_window(raw_slot, visible, self._display_slots)
+                    keyboard = {"handle": window["handle"], "activate": not window.get("focused")}
+            case "close", [target]:
+                if raw_slot is not None:
+                    visible = [w for w in visible if self._display_slots.get(w.get("display")) == raw_slot]
+                window = _visible_target(target, visible, self._display_slots)
+                lines = [f"close {quote('window ' + window['handle'])}"]
             case "focus", [target] if target.strip():
-                state: dict = dict(self._session.state) if self._session is not None else {}
-                state["_display_slots"] = self._display_slots
-                lines = [f"open {quote(_focus(target, state))}"]
+                name = _focus(target, {**state, "_display_slots": self._display_slots})
+                lines = [f"open {quote(name)}"]
             case _:
-                self._events.put_nowait(LiveEvent("error", text=f"Invalid freefall-omni action: {op}"))
-                return
+                raise ValueError("Invalid action")
         line = "; ".join(lines)
         self._advance()
         self._in_flight[self.call_id] = msg.get("call") or line
         emit_telemetry("omni_action", call=self._in_flight[self.call_id], line=line)
-        self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args={"lines": lines}))
+        tool_args = {"lines": lines}
+        if keyboard is not None:
+            tool_args["keyboard"] = keyboard
+        self._events.put_nowait(LiveEvent("tool_call", call_id=self.call_id, name="act", args=tool_args))
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
         displays = self._displays(frame)
         hint, desc = parse_display_hint(target)
+        handle = desc.removeprefix("window ")
+        visible = (getattr(self._session, "state", None) or {}).get("visible_windows") or []
+        if hint and handle != desc and (_HANDLE.fullmatch(handle) or any(w.get("handle") == handle for w in visible)):
+            rect = select_display(hint, display_rects(frame, displays=displays))
+            if rect is None:
+                return None
+            matches = [w for w in visible if w.get("display") == rect.index and w.get("handle") == handle]
+            if len(matches) != 1 or not _valid_bounds(matches[0].get("bounds")):
+                return None
+            bx, by, bw, bh = matches[0]["bounds"]
+            x, y = bx + bw // 2, by + bh // 2
+            if rect.x <= x < rect.x + rect.w and rect.y <= y < rect.y + rect.h:
+                return x, y
+            return None
         if desc == "center":
             r = select_display(hint, display_rects(frame, displays=displays))
             if r is not None:

@@ -20,7 +20,7 @@ use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "task", "note", "point", "focus", "open", "close", "ink", "copy",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -40,7 +40,7 @@ pub const VERB_ALIASES: &[(&str, &str)] = &[
 pub const ELEMENT_VERBS: &[&str] = &["el_press", "el_type", "el_focus"];
 pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll", "inspect"];
 pub const RECT_VERBS: &[&str] = &["inspect", "highlight", "copy"];
-pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "point", "open"];
+pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "point", "open", "close"];
 pub const MAX_WAIT_MS: i64 = 10_000;
 pub const MIN_COPY_PX: i64 = 8;
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -549,6 +549,14 @@ pub fn parse_line(
             return bad(format!(
                 "point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)"
             ));
+        }
+        if verb == "close"
+            && !t.strip_prefix("window ").is_some_and(|handle| {
+                (1..=64).contains(&handle.len())
+                    && handle.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            })
+        {
+            return bad("close needs \"window HANDLE\"".into());
         }
         if verb == "open" {
             if !(!strip(&t).is_empty() && len(&t) <= MAX_OPEN_CHARS && is_printable(&t)) {

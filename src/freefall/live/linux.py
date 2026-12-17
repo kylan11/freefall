@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import json
 import os
 import shutil
@@ -57,6 +58,19 @@ def local_config(drive: bool = False, provider: str | None = None) -> Config:
     )
 
 
+def _follow_parent_exit(parent_pid: int) -> bool:
+    """Deliver SIGTERM if the panel parent exits; False if it already exited."""
+    if sys.platform != "linux":
+        return True
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+            return True
+    except OSError:
+        return True
+    return os.getppid() == parent_pid
+
+
 async def run(args) -> int:
     global _TELEMETRY_SINK
     client = executable("freefall-linux")
@@ -86,10 +100,19 @@ async def run(args) -> int:
     elif panel_worker:
 
         def write_panel_event(payload: dict) -> None:
-            if payload.get("event") == "omni_action":
+            if payload.get("event") in {"omni_action", "omni_result"}:
                 write_json_line(payload)
 
         _TELEMETRY_SINK = write_panel_event
+    else:
+
+        def write_status(payload: dict) -> None:
+            if payload["event"] == "omni_action":
+                print(payload["call"].split("(", 1)[0], flush=True)
+            elif payload["event"] == "omni_result" and not payload["ok"]:
+                print(payload["error"] or "Action failed", file=sys.stderr, flush=True)
+
+        _TELEMETRY_SINK = write_status
     hub = Hub(local_config(drive=args.drive, provider=args.provider))
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -99,6 +122,8 @@ async def run(args) -> int:
         except (ValueError, NotImplementedError):
             pass
     try:
+        if panel_worker and not _follow_parent_exit(os.getppid()):
+            return 0
         with tempfile.TemporaryDirectory(prefix="freefall-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
             path = Path(folder) / "live.sock"
             async with unix_serve(hub.websocket, path=path, compression=None, max_size=16_000_000, origins=[None]):
@@ -124,6 +149,12 @@ async def run(args) -> int:
                             print("Microphone on" if event["active"] else "Microphone off", flush=True)
                         elif event["event"] in {"agent", "user"}:
                             print("You" if event["event"] == "user" else "Freefall", event["text"], flush=True)
+                        elif event["event"] == "rejected":
+                            print(event["error"], file=sys.stderr, flush=True)
+                        elif event["event"] == "confirmation" and event["request"]:
+                            request = event["request"]
+                            key = request["confirm_id"]
+                            print(f"{request['summary']}  /approve {key}  or  /deny {key}", flush=True)
                         elif event["event"] == "action":
                             result = event["result"]
                             observed = result.get("observed") or {}
@@ -155,7 +186,7 @@ def main() -> int:
     parser.add_argument(
         "--drive",
         action="store_true",
-        help="allow mouse and keyboard without confirmation on every display (default is dry-run)",
+        help="allow mouse and keyboard on every display (default is dry-run). Closing windows still asks.",
     )
     parser.add_argument("--mic", action="store_true", help="listen continuously to the default PipeWire source")
     parser.add_argument("--mic-source", metavar="NODE", help="listen to a named PipeWire source or object serial")
@@ -198,6 +229,8 @@ def main() -> int:
                 {**os.environ, "FREEFALL_LIVE_WORKER": json.dumps(worker), "FREEFALL_LIVE_PANEL": "1"},
             )
         return asyncio.run(run(args))
+    except asyncio.CancelledError:
+        return 0
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError) as e:

@@ -48,7 +48,7 @@ impl Platform {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Command {
     pub verb: String,
-    /// `type` and `el_type`.
+    /// `type`, `el_type` and `close`.
     pub text: Option<String>,
     /// `press`: the keys pressed together.
     pub keys: Option<Vec<String>>,
@@ -166,7 +166,7 @@ pub const SAFE_KEYS: &[&str] = &[
 pub const MODIFIER_KEYS: &[&str] = &["cmd", "control", "option", "shift", "fn"];
 pub const CHORD_MODIFIERS: &[&str] = &["cmd", "control", "option"];
 pub const CHECK_VERBS: &[&str] = &[
-    "click", "double", "drag", "type", "press", "el_press", "el_type", "open",
+    "click", "double", "drag", "type", "press", "el_press", "el_type", "open", "close",
 ];
 pub const TEXT_VERBS: &[&str] = &["type", "el_type"];
 /// Characters that type as Return: line feed, carriage return, Enter
@@ -322,6 +322,11 @@ impl Rules {
 
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
+        if cmd.verb == "close" {
+            return self
+                .closes(cmd, held)
+                .map(|reason| Verdict::new(Action::Confirm, reason));
+        }
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
             let text = cmd.text.as_deref().unwrap_or("");
             // The Windows check reads the raw text: normalize_for_deny drops
@@ -367,6 +372,9 @@ impl Rules {
     /// own, not through rule_check: an earlier rule (a delete combo,
     /// multiline text) names the line first, and cmd+delete+q still quits.
     pub fn closes(&self, cmd: &Command, held: &[String]) -> Option<String> {
+        if cmd.verb == "close" {
+            return Some(format!("{CLOSE_REASON}: {}", cmd.text.as_deref().unwrap_or("window")));
+        }
         let keys = self.keys_down(cmd, held);
         let non_modifier = keys.iter().any(|k| !MODIFIER_KEYS.contains(&k.as_str()));
         if !keys.is_empty() && (cmd.verb == "press" || !cmd.modifier.unwrap_or(false) || non_modifier) {
@@ -484,6 +492,22 @@ mod tests {
             Rules::new(Platform::Linux)
                 .rule_check(&press(&["cmd", "r"]), &[])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn targeted_close_asks_even_when_confirmations_are_off() {
+        let rules = Rules::new(Platform::Linux);
+        let cmd = Command {
+            verb: "close".into(),
+            text: Some("window abcd".into()),
+            ..Default::default()
+        };
+        let v = rules.rule_check(&cmd, &[]).unwrap();
+        let v = rules.without_confirmations(&cmd, v, &[]);
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Confirm, "quits or closes: window abcd")
         );
     }
 

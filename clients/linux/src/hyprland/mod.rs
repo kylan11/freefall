@@ -8,6 +8,7 @@ mod video;
 use crate::{CLIENT_NAME, input, linux, proc};
 use freefall_client_core::backend::{Backends, Input};
 use freefall_client_core::protocol::{BrainEvent, Mode, Point, brain::Speaker};
+use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_client_core::transport::{SharedTransport, WsTransport};
 use layout::{Compositor, err};
@@ -15,7 +16,7 @@ use serde_json::json;
 use std::io::{BufRead, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -23,6 +24,14 @@ use std::time::{Duration, Instant};
 
 fn local_provider(provider: &str) -> bool {
     matches!(provider.split_once(':'), Some(("minicpm" | "omni", model)) if !model.trim().is_empty())
+}
+
+fn transcript_event(role: Speaker, is_final: Option<bool>) -> &'static str {
+    match (role, is_final) {
+        (Speaker::User, _) => "user",
+        (Speaker::Agent, Some(true)) => "agent",
+        (Speaker::Agent, _) => "partial",
+    }
 }
 
 fn ts_ms() -> f64 {
@@ -37,6 +46,29 @@ fn emit(mut event: serde_json::Value) {
 }
 
 const BLOCK_BYTES: usize = 24_000 * 2 * 20 / 1000;
+
+#[derive(Default)]
+struct CommandStops {
+    cancel_cmd: Arc<AtomicBool>,
+    pending: Mutex<usize>,
+}
+
+impl CommandStops {
+    fn request(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.cancel_cmd.store(true, Ordering::Release);
+        *pending += 1;
+    }
+
+    fn handled(&self) {
+        // A second /stop may already be queued behind the one we just handled.
+        let mut pending = self.pending.lock().unwrap();
+        *pending -= 1;
+        if *pending == 0 {
+            self.cancel_cmd.store(false, Ordering::Release);
+        }
+    }
+}
 
 fn stream_pcm(
     mut audio: impl Read,
@@ -141,11 +173,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let (send, lines) = mpsc::sync_channel(8);
     let quit = stop.clone();
+    let stops = Arc::new(CommandStops::default());
+    let reader_stops = stops.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if line.trim() == "/quit" {
                 quit.store(true, Ordering::Relaxed);
                 break;
+            }
+            if line.trim() == "/stop" {
+                reader_stops.request();
             }
             if send.send(line).is_err() {
                 break;
@@ -159,8 +196,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut monitor = None;
     let input: Box<dyn Input> = if drive {
         cfg.mode = Mode::Drive;
+        cfg.confirm = ConfirmPolicy::Interactive;
         cfg.drive_consent = true;
-        let seat = seat::Seat::new(hypr.clone(), layout.clone(), stop.clone())?;
+        let seat = seat::Seat::new(hypr.clone(), layout.clone(), stop.clone(), stops.cancel_cmd.clone())?;
         monitor = Some(seat.monitor());
         Box::new(seat)
     } else {
@@ -183,7 +221,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     c.start(Duration::from_secs(8))?;
     c.start_live()?;
-    let limit = Instant::now() + Duration::from_secs(90);
+    let limit = Instant::now() + Duration::from_secs(120);
     let provider = loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -217,6 +255,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut next = Instant::now();
     let mut eof = false;
     let mut pending = false;
+    let mut prompt = None;
     while !c.stopped() && !stop.load(Ordering::Relaxed) {
         c.poll_user()?;
         if c.stopped() {
@@ -246,18 +285,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Ok(line) if line.trim() == "/stop" => {
                     pending = false;
                     c.interrupt_live()?;
+                    stops.handled();
+                }
+                Ok(line) if line.starts_with("/approve ") || line.starts_with("/deny ") => {
+                    let (action, id) = line.split_once(' ').unwrap();
+                    if !c.answer_confirmation(id.trim(), action == "/approve")? {
+                        emit(json!({"event":"rejected","error":"Confirmation expired or cancelled"}));
+                    }
                 }
                 Ok(line) if line.trim() == "/mic on" => {
+                    c.send_text("/mic on")?;
                     if device.is_none() {
-                        c.send_text("/mic on")?;
                         device = Some(microphone(source, sender.clone(), trace)?);
                     }
                     emit(json!({"event":"mic","active":true}));
                 }
                 Ok(line) if line.trim() == "/mic off" => {
-                    if device.take().is_some() {
-                        c.send_text("/mic off")?;
-                    }
+                    drop(device.take());
+                    c.send_text("/mic off")?;
                     emit(json!({"event":"mic","active":false}));
                 }
                 Ok(line) if !line.trim().is_empty() => {
@@ -275,13 +320,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Err(s.error.unwrap_or_else(|| "Live closed or changed backend".into()));
             }
             Some(BrainEvent::LiveTranscript(t)) => {
-                let who = if t.is_final != Some(true) {
-                    "partial"
-                } else if t.role == Speaker::User {
-                    "user"
-                } else {
-                    "agent"
-                };
+                let who = transcript_event(t.role, t.is_final);
                 emit(json!({"event":who,"text":t.text}));
             }
             Some(BrainEvent::LiveActivity(a)) => {
@@ -290,8 +329,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 emit(json!({"event":"activity","data":a}));
             }
+            Some(BrainEvent::Error(e)) if e.code == "action_rejected" => {
+                pending = false;
+                emit(json!({"event":"rejected","error":e.message}));
+            }
             Some(BrainEvent::Error(e)) => return Err(e.message),
             _ => {}
+        }
+        if eof && let Some(request) = c.confirmation() {
+            c.answer_confirmation(&request.confirm_id.clone(), false)?;
+        }
+        let current = c.confirmation().map(|r| r.confirm_id.clone());
+        if current != prompt {
+            emit(json!({"event":"confirmation","request":c.confirmation()}));
+            prompt = current;
         }
         for r in c.results.drain(..) {
             emit(json!({"event":"action","result":r,"completed_ms":session_start_ms + r.at * 1000.}));
@@ -315,6 +366,27 @@ mod tests {
         fakes, media,
         transport::{Incoming, Transport, mem_pair},
     };
+
+    #[test]
+    fn a_stop_remains_latched_until_its_own_line_is_handled() {
+        let stops = CommandStops::default();
+        stops.request();
+        stops.request();
+        stops.handled();
+        assert!(stops.cancel_cmd.load(Ordering::Acquire));
+        stops.handled();
+        assert!(!stops.cancel_cmd.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_agent_transcripts_can_be_partial_replies() {
+        for flag in [None, Some(false), Some(true)] {
+            assert_eq!(transcript_event(Speaker::User, flag), "user");
+        }
+        assert_eq!(transcript_event(Speaker::Agent, None), "partial");
+        assert_eq!(transcript_event(Speaker::Agent, Some(false)), "partial");
+        assert_eq!(transcript_event(Speaker::Agent, Some(true)), "agent");
+    }
 
     #[test]
     fn only_named_local_live_models_are_accepted() {
