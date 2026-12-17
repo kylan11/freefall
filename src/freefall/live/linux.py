@@ -11,28 +11,15 @@ import shutil
 import signal
 import sys
 import tempfile
-import time
 from pathlib import Path
-from typing import Callable
 
 from websockets.asyncio.server import unix_serve
 
 from ..config import Config
 from ..server import Hub
-from . import DEFAULT_LIVE
+from . import DEFAULT_LIVE, emit_telemetry, set_telemetry_sink
 
-TelemetrySink = Callable[[dict], None]
-_TELEMETRY_SINK: TelemetrySink | None = None
-
-
-def emit_telemetry(event: str, **fields) -> None:
-    """Emit a monotonic-timestamped JSON telemetry record when FREEFALL_LIVE_TIMINGS=1."""
-    sink = _TELEMETRY_SINK
-    if sink is None:
-        return
-    now_ms = time.monotonic_ns() / 1_000_000.0
-    payload = {"event": event, "ts_ms": now_ms, **fields}
-    sink(payload)
+__all__ = ["DEFAULT_LIVE", "emit_telemetry", "executable", "local_config", "main", "run"]
 
 
 def executable(name: str) -> str | None:
@@ -72,7 +59,6 @@ def _follow_parent_exit(parent_pid: int) -> bool:
 
 
 async def run(args) -> int:
-    global _TELEMETRY_SINK
     client = executable("freefall-linux")
     if not client:
         raise RuntimeError("build freefall-linux with the hyprland feature and put it on PATH")
@@ -96,14 +82,14 @@ async def run(args) -> int:
         sys.stdout.flush()
 
     if trace:
-        _TELEMETRY_SINK = write_json_line
+        set_telemetry_sink(write_json_line)
     elif panel_worker:
 
         def write_panel_event(payload: dict) -> None:
             if payload.get("event") in {"omni_action", "omni_result"}:
                 write_json_line(payload)
 
-        _TELEMETRY_SINK = write_panel_event
+        set_telemetry_sink(write_panel_event)
     else:
 
         def write_status(payload: dict) -> None:
@@ -112,7 +98,7 @@ async def run(args) -> int:
             elif payload["event"] == "omni_result" and not payload["ok"]:
                 print(payload["error"] or "Action failed", file=sys.stderr, flush=True)
 
-        _TELEMETRY_SINK = write_status
+        set_telemetry_sink(write_status)
     hub = Hub(local_config(drive=args.drive, provider=args.provider))
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -178,7 +164,7 @@ async def run(args) -> int:
                 loop.remove_signal_handler(signal.SIGTERM)
             except (ValueError, NotImplementedError):
                 pass
-        _TELEMETRY_SINK = None
+        set_telemetry_sink(None)
 
 
 def main() -> int:

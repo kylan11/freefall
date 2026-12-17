@@ -48,21 +48,10 @@ constexpr const char *displays[] = {"upper", "lower"};
 constexpr char system_turn[] = "<|im_start|>system\n";
 constexpr char user_turn[] = "<|im_end|>\n<|im_start|>user\n";
 constexpr char model_turn[] = "<|im_end|>\n<|im_start|>assistant\n";
+// Single GBNF for idle and running states; idle cancel() is swallowed cleanly instead of forcing a mutating fallback.
 constexpr char grammar_cot[] =
     R"gbnf(root ::= "heard(" arg ") " act
 act ::= "idle()" | "cancel()" | ("click" | "double_click" | "right_click" | "move") "(" disp ", " target ")" | "drag(" disp ", " target ", " target ")" | "scroll(" disp ", " (target ", ")? "\"" ("up" | "down") "\")" | ("focus" | "close") "(" target ")" | "type(" (disp ", " target ", ")? arg ")" | "say(" arg ")" | "press(" (disp ", ")? keycombo ")"
-disp ::= "upper" | "lower"
-target ::= "\"" [A-Za-z0-9] [A-Za-z0-9 ._%+:/-]* "\""
-arg ::= "\"" ([^"\\\x00-\x1f] | "\\" ["\\nt])+ "\""
-keycombo ::= "\"" (mod "+")? (mod "+")? key "\""
-mod ::= "ctrl" | "alt" | "shift" | "super"
-key ::= [a-z0-9] | "enter" | "return" | "tab" | "space" | "backspace" | "delete" | "escape" | "home" | "end" | "pageup" | "pagedown" | "left" | "right" | "up" | "down" | "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" | "[" | "]" | "-" | "=" | "/" | "." | ","
-)gbnf";
-
-// Idle-state GBNF: cancel() is structurally disallowed when no action is in flight.
-constexpr char grammar_cot_idle[] =
-    R"gbnf(root ::= "heard(" arg ") " act
-act ::= "idle()" | ("click" | "double_click" | "right_click" | "move") "(" disp ", " target ")" | "drag(" disp ", " target ", " target ")" | "scroll(" disp ", " (target ", ")? "\"" ("up" | "down") "\")" | ("focus" | "close") "(" target ")" | "type(" (disp ", " target ", ")? arg ")" | "say(" arg ")" | "press(" (disp ", ")? keycombo ")"
 disp ::= "upper" | "lower"
 target ::= "\"" [A-Za-z0-9] [A-Za-z0-9 ._%+:/-]* "\""
 arg ::= "\"" ([^"\\\x00-\x1f] | "\\" ["\\nt])+ "\""
@@ -248,6 +237,25 @@ bool has_second_sentence(string_view s) {
     return false;
 }
 
+bool is_standalone_stop(string_view heard) {
+    string norm;
+    bool prev_space = true;
+    for (unsigned char c : heard) {
+        if (std::isalnum(c)) {
+            norm.push_back(char(std::tolower(c)));
+            prev_space = false;
+        } else if (!prev_space) {
+            norm.push_back(' ');
+            prev_space = true;
+        }
+    }
+    while (!norm.empty() && norm.back() == ' ') norm.pop_back();
+    for (string_view stop : {"stop", "cancel", "abort", "halt", "nevermind", "never mind",
+                             "ferma", "fermati", "basta", "annulla", "alt", "stoppa"})
+        if (norm == stop) return true;
+    return false;
+}
+
 struct StrictConfirmation {
     float cutoff;
     int required;
@@ -255,7 +263,7 @@ struct StrictConfirmation {
     string pending;
     int count = 0;
 
-    StrictConfirmation(float margin = -100.0f, int n = 3) : cutoff(margin), required(n) {
+    StrictConfirmation(float margin = 0.0f, int n = 3) : cutoff(margin), required(n) {
         require(n > 0, "FREEFALL_OMNI_CONFIRM must be positive");
     }
 
@@ -265,7 +273,7 @@ struct StrictConfirmation {
     }
 
     bool accept(const string &call, const string &heard, float margin, bool immediate, bool tail_paused) {
-        if (call.empty() || call == "idle()" || !(margin > cutoff)) {
+        if (call.empty() || call == "idle()" || (!immediate && !(margin > cutoff))) {
             reset();
             return false;
         }
@@ -495,7 +503,7 @@ struct Result {
     }
 };
 
-enum class AudioStep { skip, decode, commit };
+enum class AudioStep { skip, decode, redecode, commit };
 
 struct VisualEpoch {
     uint64_t window_epoch = 0;
@@ -510,6 +518,7 @@ struct SpeechWindow {
     string window_state;
     string last_heard;
     bool post_cancel_mute = false;
+    bool revalidate_on_pause = false;
     int silent_idle_chunks = 0;
 
     void discard_pending() {
@@ -523,6 +532,7 @@ struct SpeechWindow {
         last_heard.clear();
         silent_idle_chunks = 0;
         post_cancel_mute = false;
+        revalidate_on_pause = false;
     }
 
     bool tail_paused() const { return pcm_rms(live_pcm, tail_samples) < silence; }
@@ -533,14 +543,21 @@ struct SpeechWindow {
 
     void validate_pending() {
         if (!pending) return;
+        const auto &op = pending->action.at("op");
+        if (op == "say" || op == "cancel") return;
         const auto &target = pending->action.at("display");
-        const bool all_displays = target.is_null() || pending->action.at("op") == "type";
         bool stale = pending_epoch.window_epoch != visual_epoch.window_epoch;
-        for (size_t i = 0; i < visual_epoch.screen_epoch.size(); ++i)
-            if ((all_displays || target == displays[i]) &&
-                pending_epoch.screen_epoch[i] != visual_epoch.screen_epoch[i])
-                stale = true;
-        if (stale) discard_pending();
+        if (op != "close" && op != "focus") {
+            const bool all_displays = target.is_null() || op == "type";
+            for (size_t i = 0; i < visual_epoch.screen_epoch.size(); ++i)
+                if ((all_displays || target == displays[i]) &&
+                    pending_epoch.screen_epoch[i] != visual_epoch.screen_epoch[i])
+                    stale = true;
+        }
+        if (stale) {
+            discard_pending();
+            revalidate_on_pause = true;
+        }
     }
 
     void update_windows(const string &windows) {
@@ -569,6 +586,10 @@ struct SpeechWindow {
             if (!tail_paused()) return AudioStep::skip;
             validate_pending();
             if (pending) return AudioStep::commit;
+            if (revalidate_on_pause) {
+                revalidate_on_pause = false;
+                return AudioStep::redecode;
+            }
             if (++silent_idle_chunks >= 2) reset();
             return AudioStep::skip;
         }
@@ -578,6 +599,7 @@ struct SpeechWindow {
 
     bool confirm(const Result &result, bool immediate) {
         pending.reset();
+        revalidate_on_pause = false;
         const auto call = result.action.is_null() ? "" : result.action.at("call").get<string>();
         if (confirmation.accept(call, result.heard, result.margin, immediate, tail_paused())) return true;
         if (confirmation.count) {
@@ -616,7 +638,7 @@ class Engine {
     llama_memory_t mem;
     const llama_vocab *vocab;
     llama_batch_ext_ptr batch;
-    llama_sampler_ptr running_sampler, idle_sampler;
+    llama_sampler_ptr grammar_sampler;
     vector<llama_token_data> candidates;
     Tokens blocked, prefix, user, model, running;
     llama_pos pos = 0;
@@ -799,7 +821,7 @@ class Engine {
     Result generate(llama_pos &cursor, const Input &item, const Inbox &inbox) {
         Result result;
         feed(1, cursor, model, true);
-        auto *sampler = execution.in_flight() ? running_sampler.get() : idle_sampler.get();
+        auto *sampler = grammar_sampler.get();
         llama_sampler_reset(sampler);
         for (int i = 0; i < token_limit && !inbox.interrupted(item); ++i) {
             // The first token is forced by heard(...); score the actual action choice.
@@ -874,9 +896,12 @@ class Engine {
         auto result = generate(cursor, item, inbox);
         require(llama_memory_seq_pos_max(mem, 0) == pos - 1 && llama_memory_seq_pos_max(mem, 1) == cursor - 1,
                 "KV fork isolation failed");
-        const bool immediate = typed ||
-                               (in_flight && !result.action.is_null() && result.action["op"] == "cancel");
-        const bool commit = !inbox.interrupted(item) && speech.confirm(result, immediate);
+        const bool idle_stop = !in_flight && !result.action.is_null() &&
+                               (result.action["op"] == "cancel" ||
+                                (is_standalone_stop(result.heard) && result.action["op"] != "idle"));
+        const bool immediate = !idle_stop &&
+                               (typed || (in_flight && !result.action.is_null() && result.action["op"] == "cancel"));
+        const bool commit = !idle_stop && !inbox.interrupted(item) && speech.confirm(result, immediate);
         if (trace) {
             std::fprintf(stderr, "[omni] op=%s pcm=%zums rms=%.4f margin=%.2f complete=%d commit=%d raw=%s\n",
                          typed ? "text" : "audio", speech.live_pcm.size() * 1000 / input_rate,
@@ -891,6 +916,15 @@ class Engine {
                     llama_memory_seq_pos_max(mem, 0) == pos - 1,
                 "KV resolution failed");
         if (inbox.interrupted(item)) return;
+        if (idle_stop) {
+            speech.finish(true, typed ? 0.0f : slice_rms);
+            set_listening(false);
+            if (typed && reasoning && !in_flight) {
+                reasoning = false;
+                emit(parse_action("idle()"));
+            }
+            return;
+        }
         if (commit) {
             dispatch(std::move(result), item, inbox, slice_rms);
             return;
@@ -916,6 +950,9 @@ class Engine {
             set_listening(!speech.live_pcm.empty());
             if (step == AudioStep::decode) {
                 latest_speech = rms;
+            } else if (step == AudioStep::redecode) {
+                decide(item, inbox, rms);
+                latest_speech = 0;
             } else if (step == AudioStep::commit) {
                 // The speech fork is gone. Replay its generated tokens, never the trailing silence.
                 auto pending = std::move(*speech.pending);
@@ -952,12 +989,12 @@ class Engine {
 public:
     Engine(llama_context *ctx, mtmd_context *mm)
         : ctx(ctx), mm(mm), mem(llama_get_memory(ctx)), vocab(llama_model_get_vocab(llama_get_model(ctx))),
-          batch(llama_batch_ext_init(ctx)), running_sampler(llama_sampler_init_grammar(vocab, grammar_cot, "root")),
-          idle_sampler(llama_sampler_init_grammar(vocab, grammar_cot_idle, "root")), candidates(llama_vocab_n_tokens(vocab)) {
-        require(batch && mem && running_sampler && idle_sampler && mtmd_support_vision(mm) && mtmd_support_audio(mm) &&
+          batch(llama_batch_ext_init(ctx)), grammar_sampler(llama_sampler_init_grammar(vocab, grammar_cot, "root")),
+          candidates(llama_vocab_n_tokens(vocab)) {
+        require(batch && mem && grammar_sampler && mtmd_support_vision(mm) && mtmd_support_audio(mm) &&
                     mtmd_get_audio_sample_rate(mm) > 0,
                 "missing grammar, memory, vision or audio support");
-        speech.confirmation = StrictConfirmation(setting("FREEFALL_OMNI_MARGIN", -100.0f),
+        speech.confirmation = StrictConfirmation(setting("FREEFALL_OMNI_MARGIN", 0.0f),
                                                  setting("FREEFALL_OMNI_CONFIRM", 3));
         for (int id = 0; id < int(candidates.size()); ++id)
             if (!llama_vocab_is_eog(vocab, id) && llama_vocab_is_control(vocab, id)) blocked.push_back(id);
@@ -1028,7 +1065,7 @@ void self_test(const string &path) {
     auto allowed = [](const string &call) { return accepts(grammar_cot, "heard(\"test\") " + call); };
     auto check = [&](const string &call, const string &op, const json &display, const vector<string> &args) {
         const string raw = "heard(\"test\") " + call;
-        require(allowed(call) && accepts(grammar_cot_idle, raw) == (op != "cancel"), "grammar mismatch " + raw);
+        require(allowed(call), "grammar mismatch " + raw);
         require(extract_heard(raw) == "test" && extract_action(raw) == call, "heard/action split");
         auto action = parse_action(extract_action(raw));
         require(action == json{{"event", "action"}, {"op", op}, {"display", display}, {"call", call}, {"args", args}},
@@ -1062,11 +1099,14 @@ void self_test(const string &path) {
                        "click(left, \"A\")", "scroll(lower, \"side\")", "drag(upper, \"x\")", "say(\"\\r\")"})
         require(!allowed(bad), "grammar accepted " + bad);
     const string escaped = R"wire(heard("say \"ok\") cancel()\nnow") say("ok"))wire";
-    require(accepts(grammar_cot_idle, escaped) && extract_heard(escaped) == "say \"ok\") cancel()\nnow" &&
+    require(accepts(grammar_cot, escaped) && extract_heard(escaped) == "say \"ok\") cancel()\nnow" &&
                 extract_action(escaped) == "say(\"ok\")", "escaped heard text");
-    require(!accepts(grammar_cot, "idle()") && !accepts(grammar_cot_idle, "heard(\"stop\") cancel()") &&
+    require(!accepts(grammar_cot, "idle()") && accepts(grammar_cot, "heard(\"stop\") cancel()") &&
                 !accepts(grammar_cot, "heard(\"\") idle()") && extract_action("heard(\"unfinished").empty(),
             "require complete heard prefix");
+    require(is_standalone_stop("Stop!") && is_standalone_stop("  fermati. ") && is_standalone_stop("Never mind") &&
+                !is_standalone_stop("stop the music") && !is_standalone_stop("scroll down"),
+            "standalone stop classifier");
     require(extract_heard("heard(\"stop\")") == "stop" && extract_action("heard(\"stop\")cancel()").empty(),
             "separate heard text from a missing or malformed action");
     for (string bad : {"scroll(upper, \"list\", \"left\")", "scroll(lower, \"a\", \"b\", \"up\")", "scroll(lower, \"\", \"up\")"})
@@ -1128,18 +1168,19 @@ void self_test(const string &path) {
     require(!has_second_sentence("scroll down. No wait.") && !has_second_sentence("Scroll down! One two three") &&
                 has_second_sentence(multi) && has_second_sentence("Stop? Poi apri il menu."), "second sentence");
     StrictConfirmation policy;
-    require(policy.required == 3 && policy.cutoff == -100.0f && policy.pause_confirm &&
-                !policy.accept(left, multi, 0, false, false) && !policy.accept(right, multi, 0, false, false) &&
-                !policy.accept(right, multi, 0, false, false) &&
-                policy.accept("close(\"Terminal on the right\")", multi, 0, false, false), "exact call confirmation");
-    require(!policy.accept("click(lower, \"Green button\")", multi, 0, false, false) &&
-                !policy.accept("click(lower, \"Green\")", multi, 0, false, false) && policy.count == 1 &&
-                !policy.accept("", multi, 0, false, false) && !policy.count, "no single-word confirmation");
+    require(policy.required == 3 && policy.cutoff == 0.0f && policy.pause_confirm &&
+                !policy.accept(left, multi, 1.0f, false, false) && !policy.accept(right, multi, 1.0f, false, false) &&
+                !policy.accept(right, multi, 1.0f, false, false) &&
+                policy.accept("close(\"Terminal on the right\")", multi, 1.0f, false, false), "exact call confirmation");
+    require(!policy.accept("click(lower, \"Green button\")", multi, 1.0f, false, false) &&
+                !policy.accept("click(lower, \"Green\")", multi, 1.0f, false, false) && policy.count == 1 &&
+                !policy.accept("", multi, 1.0f, false, false) && !policy.count, "no single-word confirmation");
     for (int i = 0; i < 4; ++i)
-        require(!policy.accept(left, "Close the terminal. No wait.", 0, false, false), "premature commit");
-    require(!policy.accept("idle()", "", 0, true, true) && !policy.accept(left, multi, -100, false, true) &&
-                policy.accept(right, "", 0, true, false) && policy.accept("cancel()", "", 0, true, false) &&
-                policy.accept(left, "", 0, false, true), "margin, typed, running cancel and pause policy");
+        require(!policy.accept(left, "Close the terminal. No wait.", 1.0f, false, false), "premature commit");
+    require(!policy.accept("idle()", "", 1.0f, true, true) && !policy.accept(left, multi, 0.0f, false, true) &&
+                !policy.accept(left, multi, -0.5f, false, true) &&
+                policy.accept(right, "", 0.0f, true, false) && policy.accept("cancel()", "", -0.5f, true, false) &&
+                policy.accept(left, "", 0.17f, false, true), "margin, typed, running cancel and pause policy");
 
     SpeechWindow speech;
     const vector<float> voice(5600, 0.02f), quiet(5600, 0.001f);
@@ -1152,6 +1193,7 @@ void self_test(const string &path) {
     candidate.raw = "heard(\"Scroll down\") scroll(lower, \"down\")";
     candidate.ids = {42, 43};
     candidate.first_ts = 10;
+    candidate.margin = 1.0f;
     candidate.complete = true;
     candidate.parse();
     Inbox outcomes;
@@ -1172,39 +1214,57 @@ void self_test(const string &path) {
     speech.update_windows("[windows] A");
     require(speech.pending && speech.confirmation.count == 1, "unchanged windows preserve pending action");
     speech.update_windows("[windows] B");
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::skip,
-            "changed windows invalidate silent-tail commit");
+    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode &&
+                push(quiet) == AudioStep::skip, "changed windows re-evaluate once on silent tail");
     pend(candidate);
     speech.screen_changed(0);
     require(speech.pending && speech.confirmation.count == 1 && push(quiet) == AudioStep::commit,
             "upper video preserves a lower action");
     pend(candidate);
     speech.screen_changed(1);
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::skip,
-            "changed lower frame invalidates lower action");
+    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode &&
+                push(quiet) == AudioStep::skip, "changed lower frame re-evaluates lower action once");
     auto upper = candidate;
     upper.action = parse_action("scroll(upper, \"down\")");
     pend(upper);
     speech.screen_changed(1);
     require(speech.pending && speech.confirmation.count == 1, "lower video preserves an upper action");
     speech.screen_changed(0);
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::skip,
-            "changed upper frame invalidates upper action");
+    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
+            "changed upper frame re-evaluates upper action once");
+    auto reply = candidate;
+    reply.action = parse_action("say(\"Sì, ti sento.\")");
+    pend(reply);
+    speech.screen_changed(0);
+    speech.screen_changed(1);
+    speech.update_windows("[windows] C");
+    require(speech.pending && push(quiet) == AudioStep::commit, "say survives screen and window updates");
+    for (string call : {"close(\"kitty\")", "focus(\"com.t3tools.T3Code\")"}) {
+        auto win_op = candidate;
+        win_op.action = parse_action(call);
+        pend(win_op);
+        speech.screen_changed(0);
+        speech.screen_changed(1);
+        require(speech.pending && push(quiet) == AudioStep::commit, "close/focus survive pixel flicker");
+        pend(win_op);
+        speech.update_windows("[windows] " + call);
+        require(!speech.pending && push(quiet) == AudioStep::redecode, "close/focus re-evaluate on window change");
+    }
     auto unbound = candidate;
     unbound.action = parse_action("press(\"space\")");
     for (int i = 0; i < 2; ++i) {
         pend(unbound);
         speech.screen_changed(i);
-        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::skip,
-                "either frame invalidates an unbound action");
+        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
+                "either frame re-evaluates an unbound action");
     }
     auto typed_cross = candidate;
     typed_cross.action = parse_action("type(lower, \"box\", \"1234\")");
     for (int i = 0; i < 2; ++i) {
         pend(typed_cross);
         speech.screen_changed(i);
-        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::skip,
-                "either frame invalidates a potentially cross-monitor type action");
+        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
+                "either frame re-evaluates a potentially cross-monitor type action");
     }
     speech.reset();
     std::puts("PASS completion requires new input, window and per-display silent-tail validation");

@@ -58,7 +58,7 @@ def test_co_resident_server_parameters(tmp_path, monkeypatch):
         "-ctk": "q8_0",
         "-ctv": "q8_0",
         "-fa": "on",
-        "--image-max-tokens": "512",
+        "--image-max-tokens": "1024",
         "--image-min-tokens": "256",
     }.items():
         assert args[args.index(flag) + 1] == value
@@ -151,10 +151,10 @@ def test_locate_uses_crop_refinement_and_guards_edge_jumps():
     assert pt2 == (1720, 1800)
     assert g.last_timing["refined"] is False
 
-    # Upper 1920x1080 skips Pass 2 (<= 2000px wide) and maps into DP-1 origin (x0=760, y0=0).
+    # Upper 1920x1080 (> 1200px wide) also refines via Pass 2 and maps into DP-1 origin (x0=760, y0=0).
     calls.clear()
     pt3 = asyncio.run(g.locate("[upper] play icon", frame))
-    assert calls == [(1920, 1080)]
+    assert calls == [(1920, 1080), (800, 500)]
     assert pt3 == (760 + 960, 540)
 
 
@@ -267,3 +267,25 @@ def test_resizing_and_zoom_preserve_target_coordinates():
     x, y = asyncio.run(grounder.locate("[lower] green marker", marked))
     assert (x - 3174) ** 2 + (y - 1335) ** 2 < 24**2
     assert grounder.last_timing["refined"]
+
+
+def test_region_precrop_restricts_pass1_and_refines_half_screen_window():
+    frame = _dual_frame()
+    grounder = LocalVLMGrounder()
+    grounder._client = object()
+    sizes: list[tuple[int, int]] = []
+
+    async def fake_query(jpeg, prompt):
+        with Image.open(BytesIO(jpeg)) as view:
+            sizes.append(view.size)
+        return (500, 500), 1.0, "ok"
+
+    grounder._query = fake_query
+    pt = asyncio.run(grounder.locate("[lower] Security tab", frame, region=(15, 1080, 1700, 1440)))
+    assert pt == (865, 1800)
+    assert sizes == [(1700, 1440), (800, 480)]
+    assert grounder.last_timing["refined"] is True
+    # A region disjoint from the requested display must abstain instead of widening.
+    sizes.clear()
+    assert asyncio.run(grounder.locate("[lower] Security tab", frame, region=(760, 0, 1920, 1080))) is None
+    assert sizes == []

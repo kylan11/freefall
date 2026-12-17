@@ -161,7 +161,11 @@ class WireGate(SafetyGate):
             if len(matches) != 1:
                 return False
             window = matches[0]
-            label = " ".join(f"{window.get('app', '')} {window.get('title', '')}".split())[:96]
+            app = (window.get("app") or "").strip()
+            title = (window.get("title") or "").strip()
+            label = " ".join((app if not title or title.casefold() == app.casefold() else f"{app} {title}").split())[
+                :96
+            ]
             what = f"Close {label or 'window'} on display {window['display']} ({handle})?"
         approved = await s.request(
             key,

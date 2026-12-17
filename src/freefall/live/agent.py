@@ -661,13 +661,73 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
-                for line in batch:
+                active_keyboard = keyboard
+                local_planner = bool(getattr(getattr(self, "backend", None), "local_planner", False))
+
+                def _batch_verb(raw: str) -> str:
+                    m = _VERB.match(raw)
+                    return VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower()) if m else ""
+
+                has_kbd_after = [i for i, raw in enumerate(batch) if _batch_verb(raw) in ("type", "press")]
+                for idx, line in enumerate(batch):
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     if request_id is not None and self._local_cancelled(request_id):
                         return {"ok": False, "done": done, "error": "cancelled"}
-                    self.keyboard = keyboard
+                    try:
+                        parsed = parse_line(resolved)
+                    except Rejected:
+                        parsed = None
+                    if (
+                        parsed is not None
+                        and parsed.verb in ("click", "double")
+                        and any(k > idx for k in has_kbd_after)
+                    ):
+                        state = getattr(self.s, "state", None)
+                        visible = (
+                            [w for w in state.get("visible_windows") or [] if isinstance(w, dict)]
+                            if isinstance(state, dict)
+                            else []
+                        )
+                        if visible or local_planner:
+                            px, py = parsed.args["x"], parsed.args["y"]
+                            hits = [
+                                w
+                                for w in visible
+                                if w.get("handle")
+                                and isinstance(w.get("bounds"), (list, tuple))
+                                and len(w["bounds"]) == 4
+                                and w["bounds"][0] <= px < w["bounds"][0] + w["bounds"][2]
+                                and w["bounds"][1] <= py < w["bounds"][1] + w["bounds"][3]
+                            ]
+                            if len(hits) != 1:
+                                return {
+                                    "ok": False,
+                                    "done": done,
+                                    "error": "click did not land inside a unique visible window; refusing to type",
+                                }
+                            if active_keyboard is not None:
+                                if hits[0].get("handle") != active_keyboard.get("handle"):
+                                    return {
+                                        "ok": False,
+                                        "done": done,
+                                        "error": "click landed outside target window; refusing to type",
+                                    }
+                            else:
+                                active_keyboard = {"handle": hits[0]["handle"], "activate": False}
+                    if (
+                        local_planner
+                        and parsed is not None
+                        and parsed.verb in ("type", "press")
+                        and active_keyboard is None
+                    ):
+                        return {
+                            "ok": False,
+                            "done": done,
+                            "error": "keyboard target unbound; refusing keyboard input",
+                        }
+                    self.keyboard = active_keyboard
                     try:
                         out = await self.s.live_act([resolved])
                     finally:

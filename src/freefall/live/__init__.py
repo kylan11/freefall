@@ -4,6 +4,8 @@ through Freefall line commands. See the Live mode section of the README."""
 from __future__ import annotations
 
 import importlib
+import time
+from typing import Callable
 
 from ..config import split_spec
 from .agent import LIVE_PROMPT, TOOLS, LiveAgent
@@ -24,7 +26,27 @@ __all__ = [
     "match_ax",
     "make_backend",
     "DEFAULT_LIVE",
+    "emit_telemetry",
+    "set_telemetry_sink",
 ]
+
+TelemetrySink = Callable[[dict], None]
+_TELEMETRY_SINK: TelemetrySink | None = None
+
+
+def set_telemetry_sink(sink: TelemetrySink | None) -> None:
+    global _TELEMETRY_SINK
+    _TELEMETRY_SINK = sink
+
+
+def emit_telemetry(event: str, **fields) -> None:
+    """Emit a monotonic-timestamped JSON telemetry record to the active live sink."""
+    sink = _TELEMETRY_SINK
+    if sink is None:
+        return
+    payload = {"event": event, "ts_ms": time.monotonic_ns() / 1_000_000.0, **fields}
+    sink(payload)
+
 
 DEFAULT_LIVE = "omni:qwen3-omni-30b-a3b"
 LIVE_VENDORS = {

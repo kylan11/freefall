@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from array import array
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,8 +57,10 @@ def offline(monkeypatch):
 
 @pytest.fixture
 def telemetry(monkeypatch):
+    import freefall.live as live_pkg
+
     records = []
-    monkeypatch.setattr(linux, "_TELEMETRY_SINK", records.append)
+    monkeypatch.setattr(live_pkg, "_TELEMETRY_SINK", records.append)
     return records
 
 
@@ -286,7 +288,7 @@ def test_actions_become_single_act_lines(tmp_path, event, line):
         async with running(tmp_path / "wire") as backend:
             state = {
                 "visible_windows": [
-                    {"app": "Reader", "title": "Annual report", "handle": "0x1"},
+                    {"app": "Reader", "title": "Annual report", "handle": "0x1", "focused": True},
                     {"app": "org.kde.kolourpaint", "title": "stripes.png — KolourPaint", "handle": "0x3"},
                 ],
                 "workspaces": [{"name": "Dev", "windows": [["Editor", "0x2"]]}],
@@ -310,7 +312,10 @@ def test_actions_become_single_act_lines(tmp_path, event, line):
             backend.attach(SimpleNamespace(state=state))
             await output(backend, event)
             tool = await anext(backend.events())
-            assert tool == LiveEvent("tool_call", call_id="omni-1", name="act", args={"lines": [line]})
+            expected_args = {"lines": [line]}
+            if event["op"] in ("type", "press") and event.get("display") is None:
+                expected_args["keyboard"] = {"handle": "0x1", "activate": False}
+            assert tool == LiveEvent("tool_call", call_id="omni-1", name="act", args=expected_args)
             assert backend.call_id == tool.call_id
             if event["op"] == "type":
                 assert parse_line(line).args["text"] == event["args"][0]
@@ -323,6 +328,7 @@ def test_notes_correlate_results_and_ignore_stale_replies(tmp_path):
 
     async def run():
         async with running(path) as backend:
+            backend.attach(SimpleNamespace(state={"visible_windows": [{"handle": "0x1", "focused": True}]}))
             events = backend.events()
             await output(backend, action("press", "home"))
             first = await anext(events)
@@ -604,6 +610,7 @@ def test_listening_emits_user_activity_and_tool_result_clears_agent_activity(tmp
 
     async def run():
         async with running(path) as backend:
+            backend.attach(SimpleNamespace(state={"visible_windows": [{"handle": "0x1", "focused": True}]}))
             events = backend.events()
             await output(
                 backend,
@@ -996,7 +1003,7 @@ def test_mic_reset_during_post_action_frame_wait_suppresses_stale_continuation(t
 
     async def run():
         async with running(path) as backend:
-            backend.attach(SimpleNamespace(state={}))
+            backend.attach(SimpleNamespace(state={"visible_windows": [{"handle": "0x1", "focused": True}]}))
             await output(backend, action("press", "space"))
             call = await anext(backend.events())
             reply = asyncio.create_task(backend.send_tool_result(call.call_id, "act", {"ok": True}))
@@ -1058,36 +1065,39 @@ LiveStatus {
     Component.onCompleted: {
         receive({event: "live", mode: "drive", mic: true})
         receive({event: "agent", text: "saved reply"})
+        if (reply !== "saved reply") return Qt.exit(16)
         receive({event: "omni_action", call: "click(button)"})
-        if (lastAction !== "click(button)") return Qt.exit(1)
+        if (lastAction !== "click(button)" || reply !== "") return Qt.exit(1)
         receive({event: "omni_result", ok: false, call: "click(button)", error: "not found"})
         receive({event: "activity", data: {who: "user", active: true}})
         receive({event: "activity", data: {who: "agent", active: true}})
-        if (!listening || !busy || rejection !== "not found" || reply !== "saved reply") return Qt.exit(2)
+        if (!listening || !busy || rejection !== "not found") return Qt.exit(2)
         receive({event: "user", text: "Scroll"})
-        if (subtitle !== "Scroll" || lastRequest !== "Scroll" || reply !== "saved reply") return Qt.exit(10)
+        if (subtitle !== "Scroll" || lastRequest !== "Scroll") return Qt.exit(10)
         receive({event: "user", text: "Scroll down"})
         receive({event: "user", text: " "})
         if (lastRequest !== "Scroll down" || subtitle !== lastRequest || rejection !== "not found") return Qt.exit(11)
-        if (lastAction !== "Failed · click(button)" || reply !== "saved reply") return Qt.exit(12)
+        if (lastAction !== "Failed · click(button)") return Qt.exit(12)
         receive({event: "activity", data: {who: "user", active: false}})
         if (heard || listening || subtitle !== "Failed · click(button)") return Qt.exit(14)
-        if (reply !== "saved reply" || rejection !== "not found" || !busy) return Qt.exit(15)
+        if (rejection !== "not found" || !busy) return Qt.exit(15)
         receive({event: "mic", active: false})
         receive({event: "user", text: "stale audio"})
         if (lastRequest !== "Scroll down" || subtitle !== lastAction) return Qt.exit(13)
         receive({event: "activity", data: {who: "user", active: true}})
         if (listening || microphone) return Qt.exit(3)
         receive({event: "mic", active: true})
-        if (listening || !microphone || reply !== "saved reply" || rejection !== "not found") return Qt.exit(4)
+        if (listening || !microphone || rejection !== "not found") return Qt.exit(4)
+        receive({event: "agent", text: "Sì, ti sento."})
+        if (reply !== "Sì, ti sento." || rejection !== "") return Qt.exit(17)
         receive({event: "rejected", error: "ambiguous window"})
-        if (rejection !== "ambiguous window") return Qt.exit(5)
+        if (rejection !== "ambiguous window" || reply !== "") return Qt.exit(5)
         receive({event: "action", result: {ok: false, error: "not closed"}})
         if (rejection !== "not closed") return Qt.exit(6)
-        reply = ""
-        rejection = ""
+        receive({event: "action", result: {ok: true, observed: {via: "desktop"}}})
+        if (rejection !== "") return Qt.exit(18)
         receive({event: "omni_result", ok: true, call: "close(kitty)"})
-        if (lastAction !== "Done · close(kitty)" || reply || rejection) return Qt.exit(7)
+        if (lastAction !== "Done · close(kitty)" || rejection !== "") return Qt.exit(7)
         receive({event: "confirmation", request: {confirm_id: "c1"}})
         if (answer(true) !== "/approve c1\\n" || answer(true)) return Qt.exit(8)
         receive({event: "confirmation", request: {confirm_id: "c2"}})
@@ -1098,3 +1108,155 @@ LiveStatus {
 """)
     result = subprocess.run([qml, "-a", "core", str(test)], capture_output=True, text=True, timeout=5)
     assert result.returncode == 42, result.stderr
+
+
+def test_monitor_suffix_and_title_punctuation_resolution():
+    windows = tiled_windows()
+    windows[1]["title"] = "He’s 100% Done - YouTube - Brave"
+    slots = {1: "upper", 2: "lower"}
+    assert omni._visible_target("browser on the lower monitor", windows, slots)["handle"] == "0xb"
+    assert omni._visible_target("browser on the lower monitor.", windows, slots)["handle"] == "0xb"
+    assert omni._visible_target("brave sul monitor inferiore", windows, slots)["handle"] == "0xb"
+    assert omni._visible_target("window on the upper monitor", windows, slots)["handle"] == "0xa"
+    assert omni._visible_target("He s 100% Done - YouTube - Brave", windows, slots)["handle"] == "0xb"
+    assert omni._target_window("security tab in the browser on the left", windows[1:], slots)["handle"] == "0xb"
+    assert omni._target_window("Brave search bar", windows[1:], slots)["handle"] == "0xb"
+    assert omni._target_window("clock in the top bar", windows[1:], slots) is None
+    # A missing named app on a side must never fall back to a different app on that side.
+    with pytest.raises(omni._MissingWindow):
+        omni._target_window("address bar of the browser on the right", windows[1:], slots, strict=True)
+    # An app keyword inside a multi-word query still cannot match another app's page title.
+    windows[1]["title"] = "Terminal Emulator Guide and Kitty docs"
+    with pytest.raises(omni._MissingWindow):
+        omni._visible_target("terminal emulator", [windows[1]], slots)
+
+
+def test_targeted_type_and_bare_press_bind_keyboard_and_block_misfocused_typing(tmp_path):
+    async def run():
+        grounder = AsyncMock(spec=LocalVLMGrounder)
+        async with running(tmp_path / "wire", grounder=grounder) as backend:
+            windows = tiled_windows()
+            windows[1]["focused"] = False
+            windows[2]["focused"] = True
+            backend.attach(SimpleNamespace(state={"visible_windows": windows}))
+            frame = dual_frame()
+            await backend.send_frame(frame)
+            await output(backend, action("type", "address bar in the browser on the left", "sunset", display="lower"))
+            tool = await anext(backend.events())
+            assert tool.args["lines"] == ['click @"[lower] address bar in the browser on the left"', 'type "sunset"']
+            assert tool.args["keyboard"] == {"handle": "0xb", "activate": False}
+            await output(backend, action("press", "space"))
+            tool2 = await anext(backend.events())
+            assert tool2.args["lines"] == ["press space"]
+            assert tool2.args["keyboard"] == {"handle": "0xc", "activate": False}
+
+    asyncio.run(run())
+
+
+def test_live_agent_binds_generic_targeted_type_and_refuses_off_window_click():
+    from freefall.live.agent import LiveAgent
+    from freefall.live.resolve import Found
+
+    async def run():
+        windows = tiled_windows()
+        sent: list[tuple[list[str], dict | None]] = []
+        session = SimpleNamespace(
+            state={"visible_windows": windows},
+            clock=SimpleNamespace(now=lambda: 1.0),
+            ring=SimpleNamespace(newest=lambda: dual_frame()),
+            cfg=SimpleNamespace(live_confirm_delete=False),
+            live_turn=lambda: nullcontext(True),
+        )
+        point = [300, 900]
+        resolver = SimpleNamespace(find=AsyncMock(side_effect=lambda desc: Found(point[0], point[1], "vlm", desc, 1.0)))
+        backend = SimpleNamespace(local_planner=True, is_cancelled=lambda _: False)
+        agent = LiveAgent(session, backend, resolver, None)
+
+        async def live_act(lines):
+            sent.append((list(lines), agent.keyboard))
+            return [f"{lines[0]} (ok)"]
+
+        session.live_act = live_act
+        res = await agent.tool_act(['click @"[lower] input field"', 'type "sunset"'])
+        assert res["ok"] is True, res
+        assert sent == [
+            (["click 300 900"], {"handle": "0xb", "activate": False}),
+            (['type "sunset"'], {"handle": "0xb", "activate": False}),
+        ]
+
+        # Click landing outside any visible window (gap x=800) refuses before executing.
+        sent.clear()
+        point[:] = [800, 900]
+        bad = await agent.tool_act(['click @"[lower] input field"', 'type "sunset"'])
+        assert bad["ok"] is False and "refusing to type" in bad["error"]
+        assert sent == []
+
+        # Click landing in kitty when pre-bound to Brave refuses before clicking.
+        point[:] = [1200, 1100]
+        mismatch = await agent.tool_act(
+            ['click @"[lower] address bar in the browser on the left"', 'type "sunset"'],
+            keyboard={"handle": "0xb", "activate": False},
+        )
+        assert mismatch["ok"] is False and "outside target window" in mismatch["error"]
+        assert sent == []
+
+        # Verb aliases (write/Type) and empty visible_windows still enforce keyboard binding.
+        point[:] = [800, 900]
+        alias_bad = await agent.tool_act(['click @"[lower] input field"', 'write "sunset"'])
+        assert alias_bad["ok"] is False and "refusing to type" in alias_bad["error"]
+        session.state = {"visible_windows": []}
+        point[:] = [300, 900]
+        empty_bad = await agent.tool_act(['click @"[lower] input field"', 'Type "sunset"'])
+        assert empty_bad["ok"] is False and "refusing to type" in empty_bad["error"]
+        unbound_bare = await agent.tool_act(['type "sunset"'])
+        assert unbound_bare["ok"] is False and "unbound" in unbound_bare["error"]
+        assert sent == []
+
+    asyncio.run(run())
+
+
+def test_panel_module_worker_shares_telemetry_sink():
+    # Invoke freefall.live.linux as __main__ (exactly how shell.qml launches it)
+    # and prove freefall.live.omni.emit_telemetry hits the sink set by __main__.
+    code = (
+        "import runpy, sys\n"
+        "from freefall.live import omni\n"
+        "ns = runpy.run_module('freefall.live.linux', run_name='__main_test__')\n"
+        "seen = []\n"
+        "ns['set_telemetry_sink'](seen.append)\n"
+        "omni.emit_telemetry('omni_action', call='scroll', line='scroll')\n"
+        "ns['set_telemetry_sink'](None)\n"
+        "assert len(seen) == 1 and seen[0]['event'] == 'omni_action', seen\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_close_confirmation_deduplicates_identical_app_and_title(monkeypatch):
+    from freefall.commands import parse_line
+    from freefall.safety.gate import Verdict
+    from freefall.server.dispatch import WireGate
+
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        seen: list[str] = []
+        session = SimpleNamespace(
+            cfg=Config(drive_allowed=True, confirmations=False),
+            mode="drive",
+            held=set(),
+            typed_line="",
+            confirmations=False,
+            platform="linux",
+            state={"visible_windows": [{"handle": "0xff0102", "app": "kitty", "title": "kitty", "display": 2}]},
+            cmd_id="c1",
+            label=AsyncMock(),
+            request=AsyncMock(side_effect=lambda *a, **kw: seen.append(kw["summary"]) or True),
+            emit=AsyncMock(),
+        )
+        gate = WireGate(session, None)
+        ok = await gate.ask(parse_line('close "window 0xff0102"'), Verdict("ask", "high", "close window"))
+        assert ok is True
+        assert seen == ["Close kitty on display 2 (0xff0102)?"]
+
+    asyncio.run(run())

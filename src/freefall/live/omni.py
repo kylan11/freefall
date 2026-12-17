@@ -16,9 +16,10 @@ from PIL import Image, ImageChops, ImageStat
 
 from ..commands import quote
 from ..types import Frame, ToolSpec
+from . import emit_telemetry
 from .base import LiveEvent, resample_pcm16
 from .grounder import DisplayRect, LocalVLMGrounder, display_rects, parse_display_hint, select_display
-from .linux import emit_telemetry, executable
+from .linux import executable
 
 
 def _changed_displays(frame: Frame, previous: dict[DisplayRect, Image.Image], displays: list[dict] | None = None):
@@ -89,14 +90,51 @@ _ALIASES = {
 _SIDES = {"left", "right", "top", "bottom"}
 _APP_NAMES = set().union(*_ALIASES.values())
 _HANDLE = re.compile(r"(?:0x[0-9a-f]+|[0-9a-f]{16})")
+_MONITOR_SUFFIX = re.compile(
+    r"(?:\b(?:on(?:\s+the)?|in(?:\s+the)?)\s+(upper|lower|top|bottom)\s+(?:monitor|display|screen)|"
+    r"\bsul(?:lo)?\s+(?:monitor|schermo)\s+(superiore|inferiore))\s*$"
+)
+_SLOT_MAP = {
+    "upper": "upper",
+    "top": "upper",
+    "superiore": "upper",
+    "lower": "lower",
+    "bottom": "lower",
+    "inferiore": "lower",
+}
+_NORM_SEP = re.compile(r"[^a-z0-9]+")
+_CLAUSE_SEP = re.compile(r"\b(?:in|of)\s+(?:the\s+)?", re.I)
+_TRAILING_SIDE = re.compile(r"\bon\s+(?:the\s+)?(left|right|top|bottom)\s*$", re.I)
+
+
+def _norm_text(text: str) -> str:
+    return _NORM_SEP.sub(" ", text.casefold()).strip()
+
+
+def _filter_slot(visible: list[dict], slot: str, slots: dict[int, str] | None) -> list[dict]:
+    return [w for w in visible if (slots or {}).get(w.get("display"), w.get("slot", w.get("display"))) == slot]
 
 
 def _visible_target(target: str, visible: list[dict], slots: dict[int, str] | None = None) -> dict:
-    wanted = " ".join(target.casefold().split())
-    slot, _, rest = wanted.partition(" ")
-    if slot in ("upper", "lower"):
-        visible = [w for w in visible if (slots or {}).get(w.get("display"), w.get("slot", w.get("display"))) == slot]
+    wanted = " ".join(target.casefold().split()).rstrip(".,;:!? ")
+    has_slot = False
+    if m := _MONITOR_SUFFIX.search(wanted):
+        slot_key = m.group(1) or m.group(2)
+        visible = _filter_slot(visible, _SLOT_MAP[slot_key], slots)
+        wanted = wanted[: m.start()].strip()
+        has_slot = True
+    lead, _, rest = wanted.partition(" ")
+    if lead in ("upper", "lower"):
+        visible = _filter_slot(visible, lead, slots)
         wanted = rest
+        has_slot = True
+    elif lead in ("top", "bottom") and rest.startswith(("monitor", "display", "screen")):
+        visible = _filter_slot(visible, _SLOT_MAP[lead], slots)
+        wanted = rest.partition(" ")[2].strip()
+        has_slot = True
+    wanted = wanted.removeprefix("the ").strip()
+    if has_slot and (not wanted or wanted == "window"):
+        return _unique(visible, target)
     handle = wanted.removeprefix("window ")
     exact = [w for w in visible if w.get("handle") == handle]
     if exact or wanted.startswith("window ") or _HANDLE.fullmatch(wanted):
@@ -112,7 +150,7 @@ def _visible_target(target: str, visible: list[dict], slots: dict[int, str] | No
             del words[-2:]
         elif words[-1:] == ["on"]:
             words.pop()
-    wanted = " ".join(words).removesuffix(" window")
+    wanted = " ".join(words).removeprefix("the ").removesuffix(" window").strip()
     if side:
         visible = [w for w in visible if side in _sides(w, visible)]
         if not wanted:
@@ -122,18 +160,66 @@ def _visible_target(target: str, visible: list[dict], slots: dict[int, str] | No
 
     known_apps = _ALIASES.keys() | _APP_NAMES
     terms = [wanted] if wanted in known_apps else wanted.split()
-    app_query = not known_apps.isdisjoint(terms)
+    app_terms = [t for t in terms if t in known_apps]
+    app_only = bool(terms) and len(app_terms) == len(terms)
+    norm_wanted = _norm_text(wanted)
 
     def matches(w: dict) -> bool:
-        names = {(w.get(key) or "").casefold() for key in ("app", "class")}
-        if app_query:
-            # A browser tab about Kitty cannot establish that the window is a terminal.
-            names |= {name.rsplit(".", 1)[-1] for name in names}
-            return all(term in names or not names.isdisjoint(_ALIASES.get(term, ())) for term in terms)
+        app_names = {(w.get(key) or "").casefold() for key in ("app", "class")}
+        app_names |= {name.rsplit(".", 1)[-1] for name in app_names if name}
+        # Any known app/role keyword must match the window's own app/class, never just a page title.
+        if app_terms and not all(
+            term in app_names or not app_names.isdisjoint(_ALIASES.get(term, ())) for term in app_terms
+        ):
+            return False
+        if app_only:
+            return True
+        names = set(app_names)
         names.add((w.get("title") or "").casefold())
-        return bool(wanted) and (wanted in names or (len(wanted) >= 2 and any(wanted in name for name in names)))
+        if bool(wanted) and (wanted in names or (len(wanted) >= 2 and any(wanted in name for name in names))):
+            return True
+        if len(norm_wanted) >= 2:
+            norm_names = {_norm_text(name) for name in names if name}
+            return any(norm_wanted == n or norm_wanted in n for n in norm_names)
+        return False
 
     return _unique([w for w in visible if matches(w)], target)
+
+
+def _window_clause(desc: str) -> str | None:
+    """Extract an explicit window qualifier (e.g. 'the browser on the left') if present."""
+    if not desc:
+        return None
+    if m := _CLAUSE_SEP.search(desc):
+        clause = desc[m.end() :].strip().rstrip(".,;:!? ")
+        if clause:
+            tokens = set(_norm_text(clause).split())
+            if tokens & (_ALIASES.keys() | _APP_NAMES | _SIDES | {"window", "monitor", "display", "screen"}):
+                return clause
+    if m := _TRAILING_SIDE.search(desc.rstrip(".,;:!? ")):
+        return m.group(1)
+    first = desc.strip().split(None, 1)[0].casefold()
+    if first in (_ALIASES.keys() | _APP_NAMES):
+        return first
+    return None
+
+
+def _target_window(
+    desc: str, visible: list[dict], slots: dict[int, str] | None = None, *, strict: bool = False
+) -> dict | None:
+    """Resolve an explicit window clause inside a visual widget description, if unique."""
+    clause = _window_clause(desc)
+    if clause is None:
+        return None
+    if not visible:
+        if strict:
+            raise _MissingWindow(f"No visible window matches {clause!r}")
+        return None
+    if strict:
+        return _visible_target(clause, visible, slots)
+    with suppress(ValueError):
+        return _visible_target(clause, visible, slots)
+    return None
 
 
 def _monitor_window(slot: str, visible: list[dict], slots: dict[int, str]) -> dict:
@@ -567,16 +653,25 @@ class OmniBackend:
                 lines = [f"scroll {ref(target)} 0 {5 if direction == 'down' else -5}"]
             case "type", [text]:
                 lines = [f"type {quote(text)}"]
-                if focused := [w for w in visible if w.get("focused")]:
-                    window = _unique(focused, "focused window")
-                    keyboard = {"handle": window["handle"], "activate": False}
+                focused = [w for w in visible if w.get("focused")]
+                window = _unique(focused, "focused window")
+                keyboard = {"handle": window["handle"], "activate": False}
             case "type", [target, text] if raw_slot is not None:
                 lines = [f"click {ref(target)}", f"type {quote(text)}"]
+                candidates = [w for w in visible if self._display_slots.get(w.get("display")) == raw_slot]
+                if not candidates:
+                    raise _MissingWindow(f"No visible window on {raw_slot}")
+                if (window := _target_window(target, candidates, self._display_slots, strict=True)) is not None:
+                    keyboard = {"handle": window["handle"], "activate": False}
             case "press", [keys]:
                 lines = [f"press {keys}"]
                 if raw_slot is not None:
                     window = _monitor_window(raw_slot, visible, self._display_slots)
                     keyboard = {"handle": window["handle"], "activate": not window.get("focused")}
+                else:
+                    focused = [w for w in visible if w.get("focused")]
+                    window = _unique(focused, "focused window")
+                    keyboard = {"handle": window["handle"], "activate": False}
             case "close", [target]:
                 if raw_slot is not None:
                     visible = [w for w in visible if self._display_slots.get(w.get("display")) == raw_slot]
@@ -632,7 +727,21 @@ class OmniBackend:
                 label=frame.label,
                 meta={**(frame.meta if isinstance(frame.meta, dict) else {}), "displays": displays},
             )
-        pt = await self.grounder.locate(target, frame)
+        region = None
+        if hint and visible:
+            rect = select_display(hint, display_rects(frame, displays=displays))
+            if rect is not None:
+                candidates = [w for w in visible if w.get("display") == rect.index]
+                try:
+                    window = _target_window(desc, candidates, self._display_slots, strict=True)
+                except ValueError:
+                    return None
+                if window is not None and _valid_bounds(window.get("bounds")):
+                    region = tuple(window["bounds"])
+        if region is not None and isinstance(self.grounder, LocalVLMGrounder):
+            pt = await self.grounder.locate(target, frame, region=region)
+        else:
+            pt = await self.grounder.locate(target, frame)
         emit_telemetry(
             "grounder", target=target, point=list(pt) if pt else None, timing=getattr(self.grounder, "last_timing", {})
         )

@@ -212,7 +212,7 @@ class LocalVLMGrounder:
         mmproj: Path | None = None,
         *,
         server_bin: str | None = None,
-        image_max_tokens: int = 512,
+        image_max_tokens: int = 1024,
         image_min_tokens: int = 256,
         refine_ultrawide: bool = True,
         crop_size: tuple[int, int] = (800, 480),
@@ -368,7 +368,14 @@ class LocalVLMGrounder:
         jpeg = _encode_jpeg(view, quality=88)
         return rgb, jpeg
 
-    async def locate(self, target: str, frame: Frame, *, displays: list[dict] | None = None) -> tuple[int, int] | None:
+    async def locate(
+        self,
+        target: str,
+        frame: Frame,
+        *,
+        displays: list[dict] | None = None,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int] | None:
         """A display hint constrains both passes, including failure and refinement."""
         t_start = time.perf_counter()
         hint, desc = parse_display_hint(target)
@@ -377,6 +384,14 @@ class LocalVLMGrounder:
         if not desc or (hint is not None and chosen is None):
             return None
         bounds = (chosen.x, chosen.y, chosen.w, chosen.h) if chosen else (0, 0, frame.width, frame.height)
+        if region is not None:
+            bx, by, bw, bh = bounds
+            rx, ry, rw, rh = region
+            ix0, iy0 = max(bx, rx), max(by, ry)
+            ix1, iy1 = min(bx + bw, rx + rw), min(by + bh, ry + rh)
+            if ix1 <= ix0 or iy1 <= iy0:
+                return None
+            bounds = (ix0, iy0, ix1 - ix0, iy1 - iy0)
         _, _, bw, bh = bounds
         if bw <= 0 or bh <= 0:
             return None
@@ -389,8 +404,10 @@ class LocalVLMGrounder:
             pt1, ms1, raw1 = await self._query(view_jpeg, desc)
             timing = {"pass1_ms": round(ms1, 1), "raw1": raw1, "refined": False}
             final = norm_to_pixels(*pt1, *bounds) if pt1 is not None else None
-            if final is not None and self.refine_ultrawide and bw > 2000:
-                assert rgb is not None
+            if final is not None and self.refine_ultrawide and bw > 1200:
+                if rgb is None:
+                    rgb = Image.open(BytesIO(frame.jpeg))
+                    rgb.load()
                 px1, py1 = final
                 cx0, cy0, cw, ch = clamp_crop(px1, py1, *self.crop_size, bounds)
                 crop_jpeg = _encode_jpeg(rgb.crop((cx0, cy0, cx0 + cw, cy0 + ch)), quality=92)

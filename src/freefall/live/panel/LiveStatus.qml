@@ -57,11 +57,14 @@ QtObject {
             break;
         case "omni_action":
             heard = false;
+            rejection = "";
+            if (data.call !== "say") reply = "";
             lastAction = (drive ? "" : "Preview · ") + data.call;
             break;
         case "omni_result":
             if (!listening) heard = false;
             if (data.ok) {
+                rejection = "";
                 lastAction = (drive ? "Done · " : "Preview · ") + data.call;
             } else {
                 lastAction = "Failed · " + data.call;
@@ -70,6 +73,7 @@ QtObject {
             break;
         case "rejected":
             heard = false;
+            reply = "";
             lastAction = "Rejected";
             rejection = data.error || "Action rejected";
             break;
@@ -83,6 +87,7 @@ QtObject {
         case "agent":
             if (data.text) {
                 heard = false;
+                rejection = "";
                 lastAction = "say";
                 reply = data.text;
             }
@@ -90,9 +95,12 @@ QtObject {
         case "action":
             if (!data.result.ok) {
                 rejection = data.result.error || "Action failed";
-            } else if (!drive) {
-                const observed = data.result.observed || {};
-                lastAction = "Preview · " + (observed.planned || [observed.via || "action"]).join(", ");
+            } else {
+                rejection = "";
+                if (!drive) {
+                    const observed = data.result.observed || {};
+                    lastAction = "Preview · " + (observed.planned || [observed.via || "action"]).join(", ");
+                }
             }
             break;
         }
